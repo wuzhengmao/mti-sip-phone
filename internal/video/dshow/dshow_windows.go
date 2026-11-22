@@ -11,7 +11,7 @@
 //
 // **不再注册到 mediadevices 的 driver 管理器**：管理器把首次发现的设备
 // 永久缓存、没有注销 API，应用运行期间摄像头关闭/拔出/插入都反映不到列表里
-//（真机缺陷：笔记本摄像头关闭后刷新设备，两边界面都还显示它）。现在由
+// （真机缺陷：笔记本摄像头关闭后刷新设备，两边界面都还显示它）。现在由
 // `List` 每次实时枚举、`NewDevice` 按设备路径直接构造可打开的驱动，完全
 // 绕开管理器——依赖 mediadevices 的 frame/io/prop 包，不依赖它的
 // driver/availability 包。
@@ -25,6 +25,7 @@ import "C"
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"sync"
 	"unsafe"
@@ -33,6 +34,23 @@ import (
 	"github.com/pion/mediadevices/pkg/io/video"
 	"github.com/pion/mediadevices/pkg/prop"
 )
+
+// 本包额外支持的 DirectShow 像素格式（mediadevices 的 frame 包没有它们）。
+// RGB 格式只作兼容兜底：OBS 等虚拟摄像头常常只给 RGB24/RGB32。
+const (
+	// FormatRGB24 24 位 BGR（内存序 B,G,R），每像素 3 字节。
+	FormatRGB24 = frame.Format("RGB24")
+	// FormatRGB32 32 位 BGRX（内存序 B,G,R,X），每像素 4 字节。
+	FormatRGB32 = frame.Format("RGB32")
+)
+
+// FormatInfo 一次采集的实际协商结果（设备能力里挑出来的那一档）。
+type FormatInfo struct {
+	Width, Height int
+	Stride        int // 每行字节数（含行尾填充）
+	Format        frame.Format
+	BottomUp      bool // 源图像自下而上（RGB），需要垂直翻转
+}
 
 var (
 	callbacks   = make(map[uintptr]*camera)
@@ -48,6 +66,7 @@ type camera struct {
 	ch     chan []byte
 	done   chan struct{}
 
+	info   FormatInfo     // 最近一次 VideoRecord 的实际协商结果
 	cbuf   unsafe.Pointer // C.malloc'd buffer for DirectShow writes
 	bufLen int            // byte length of cbuf
 	bufGo  []byte
@@ -67,6 +86,9 @@ type Device interface {
 	Open() error
 	Close() error
 	VideoRecord(prop.Media) (video.Reader, error)
+	// Info 最近一次 VideoRecord 的实际协商结果（未打开时为零值）。
+	// 分辨率可能与请求不同（设备就近选择），上层要按它建编码器。
+	Info() FormatInfo
 }
 
 // List 实时枚举 DirectShow 摄像头：**每次调用都重新枚举**，设备在应用运行
@@ -201,38 +223,60 @@ func (c *camera) VideoRecord(p prop.Media) (video.Reader, error) {
 		return nil, fmt.Errorf("camera not open")
 	}
 
-	nPix := p.Width * p.Height
-	bufSize := nPix * 2
+	// 请求的格式只是"偏好"：由 C 侧在设备支持的能力里挑——请求的格式可用
+	// 就用它，否则按 NV12 → YUY2 → RGB24 → RGB32 回退；分辨率先找精确一致的，
+	// 没有就就近回退（很多虚拟摄像头只给固定几档尺寸）。
+	c.cam.width = C.int(p.Width)
+	c.cam.height = C.int(p.Height)
+	c.cam.negotiated = 0
+	switch p.FrameFormat {
+	case frame.FormatNV12:
+		c.cam.fcc = fourccNV12
+	case frame.FormatYUY2:
+		c.cam.fcc = fourccYUY2
+	default:
+		c.cam.fcc = 0 // 不指定，完全按优先级挑
+	}
+
+	var errStr *C.char
+	if C.negotiateFormat(c.cam, &errStr) == 0 {
+		return nil, fmt.Errorf("没有可用的视频格式: %s", C.GoString(errStr))
+	}
+
+	info := FormatInfo{
+		Width:    int(c.cam.width),
+		Height:   int(c.cam.height),
+		Stride:   int(c.cam.stride),
+		Format:   formatFromFCC(uint32(c.cam.fcc)),
+		BottomUp: c.cam.bottomUp != 0,
+	}
+	bufSize := frameBufSize(info)
+	if bufSize <= 0 {
+		return nil, fmt.Errorf("不支持的分辨率 %dx%d", info.Width, info.Height)
+	}
+
 	c.cbuf = C.malloc(C.size_t(bufSize))
 	if c.cbuf == nil {
 		return nil, fmt.Errorf("failed to allocate frame buffer")
 	}
 	c.bufLen = bufSize
 	c.bufGo = make([]byte, bufSize)
-	c.cam.width = C.int(p.Width)
-	c.cam.height = C.int(p.Height)
-
-	switch p.FrameFormat {
-	case frame.FormatNV12:
-		c.cam.fcc = fourccNV12
-	default:
-		c.cam.fcc = fourccYUY2
-	}
-
 	c.cam.buf = C.size_t(uintptr(c.cbuf))
 
-	var errStr *C.char
 	if C.openCamera(c.cam, &errStr) != 0 {
 		C.free(c.cbuf)
 		c.cbuf = nil
+		c.bufGo = nil
 		return nil, fmt.Errorf("failed to open device: %s", C.GoString(errStr))
 	}
+	c.info = info
 
 	callbacksMu.Lock()
 	callbacks[uintptr(unsafe.Pointer(c.cam))] = c
 	callbacksMu.Unlock()
 
 	img := &image.YCbCr{}
+	nPix := info.Width * info.Height
 
 	r := video.ReaderFunc(func() (image.Image, func(), error) {
 		b, ok := <-c.ch
@@ -240,27 +284,110 @@ func (c *camera) VideoRecord(p prop.Media) (video.Reader, error) {
 			return nil, func() {}, io.EOF
 		}
 
-		if p.FrameFormat == frame.FormatNV12 {
-			// I420: Y plane (nPix) + U plane (nPix/4) + V plane (nPix/4)
+		img.Rect = image.Rect(0, 0, info.Width, info.Height)
+		img.YStride = info.Width
+		img.CStride = info.Width / 2
+
+		switch info.Format {
+		case frame.FormatNV12:
+			// I420: Y 平面 + U 平面 + V 平面
 			img.Y = b[:nPix]
 			img.Cb = b[nPix : nPix+nPix/4]
 			img.Cr = b[nPix+nPix/4 : nPix+nPix/2]
-			img.YStride = p.Width
-			img.CStride = p.Width / 2
 			img.SubsampleRatio = image.YCbCrSubsampleRatio420
-		} else { // YUY2
-			// I422: Y plane (nPix) + Cb plane (nPix/2) + Cr plane (nPix/2)
+			return img, func() {}, nil
+		case FormatRGB24, FormatRGB32:
+			// 原始 BGR 数据：转换交给上层（internal/video 的 bgrToI420），
+			// BGR 字节序、行填充与自下而上的翻转都在那边处理。
+			bpp := 3
+			if info.Format == FormatRGB32 {
+				bpp = 4
+			}
+			return &RawFrame{
+				Pix:      b,
+				Width:    info.Width,
+				Height:   info.Height,
+				Stride:   info.Stride,
+				BPP:      bpp,
+				BottomUp: info.BottomUp,
+			}, func() {}, nil
+		default: // YUY2
+			// I422: Y 平面 + Cb 平面 + Cr 平面
 			img.Y = b[:nPix]
 			img.Cb = b[nPix : nPix+nPix/2]
 			img.Cr = b[nPix+nPix/2 : nPix*2]
-			img.YStride = p.Width
-			img.CStride = p.Width / 2
 			img.SubsampleRatio = image.YCbCrSubsampleRatio422
+			return img, func() {}, nil
 		}
-		img.Rect = image.Rect(0, 0, p.Width, p.Height)
-		return img, func() {}, nil
 	})
 	return r, nil
+}
+
+// Info 实际协商出的格式与尺寸。
+func (c *camera) Info() FormatInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.info
+}
+
+// frameBufSize 帧缓冲区大小：C 侧写入的内容按格式不同而不同
+// （NV12 转 I420、YUY2 转 I422、RGB 原样拷贝）。
+func frameBufSize(info FormatInfo) int {
+	switch info.Format {
+	case frame.FormatNV12:
+		return info.Width * info.Height * 3 / 2
+	case FormatRGB24, FormatRGB32:
+		if info.Stride <= 0 {
+			return 0
+		}
+		return info.Stride * info.Height
+	default: // YUY2 → I422
+		return info.Width * info.Height * 2
+	}
+}
+
+func formatFromFCC(fcc uint32) frame.Format {
+	switch fcc {
+	case fourccNV12:
+		return frame.FormatNV12
+	case fourccYUY2:
+		return frame.FormatYUY2
+	case fourccRGB24:
+		return FormatRGB24
+	case fourccRGB32:
+		return FormatRGB32
+	}
+	return frame.FormatNV12
+}
+
+// RawFrame 一帧未转换的 BGR 数据（RGB24: B,G,R；RGB32: B,G,R,X）。
+// 只由协商结果为 RGB24/RGB32 的摄像头返回；数据缓冲由驱动复用，
+// 调用方必须在下次 Read 之前完成转换。
+type RawFrame struct {
+	Pix      []byte
+	Width    int
+	Height   int
+	Stride   int // 每行字节数（含行尾填充）
+	BPP      int // 3 = RGB24，4 = RGB32
+	BottomUp bool
+}
+
+func (f *RawFrame) ColorModel() color.Model { return color.RGBAModel }
+func (f *RawFrame) Bounds() image.Rectangle { return image.Rect(0, 0, f.Width, f.Height) }
+
+func (f *RawFrame) At(x, y int) color.Color {
+	if x < 0 || y < 0 || x >= f.Width || y >= f.Height {
+		return color.RGBA{}
+	}
+	sy := y
+	if f.BottomUp {
+		sy = f.Height - 1 - y
+	}
+	o := sy*f.Stride + x*f.BPP
+	if o+f.BPP > len(f.Pix) {
+		return color.RGBA{}
+	}
+	return color.RGBA{R: f.Pix[o+2], G: f.Pix[o+1], B: f.Pix[o], A: 0xff}
 }
 
 func (c *camera) Properties() []prop.Media {
@@ -278,6 +405,10 @@ func (c *camera) Properties() []prop.Media {
 			fmt = frame.FormatYUY2
 		case fourccNV12:
 			fmt = frame.FormatNV12
+		case fourccRGB24:
+			fmt = FormatRGB24
+		case fourccRGB32:
+			fmt = FormatRGB32
 		default:
 			continue
 		}
@@ -293,6 +424,8 @@ func (c *camera) Properties() []prop.Media {
 }
 
 const (
-	fourccYUY2 = 0x32595559
-	fourccNV12 = 0x3231564E
+	fourccYUY2  = 0x32595559
+	fourccNV12  = 0x3231564E
+	fourccRGB24 = 0xE436EB7D
+	fourccRGB32 = 0xE436EB7E
 )

@@ -74,6 +74,13 @@ func buildDTMFTones() map[string]*wavPCM {
 	return out
 }
 
+// ---- 自动接听接通提示音（"嘀"）----
+
+// beep 自动接听接通提示音：走 WAV 资源（与振铃/挂断音同一路径）。曾用合成
+// 单频正弦，首通静默时排查过「合成 PCM 是否有问题」——改成 WAV 与其它提示音
+// 完全一致（800Hz/300ms/8000Hz 单声道，见 assets/beep.wav）。
+var beep = mustLoadWAV("assets/beep.wav")
+
 // mustLoadWAV 加载内嵌 WAV（仅支持 PCM 16bit），失败直接 panic
 // （资源损坏属于构建问题，运行期不恢复）。
 func mustLoadWAV(name string) *wavPCM {

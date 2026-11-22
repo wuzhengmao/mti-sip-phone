@@ -22,13 +22,19 @@ typedef struct
   int width;
   int height;
   uint32_t fcc;
+  int stride;   // 每行字节数（含行尾填充）
+  int bottomUp; // 1 = BITMAPINFOHEADER.biHeight > 0，图像自下而上
 } imageProp;
 
 typedef struct
 {
+  // 协商后的实际格式与尺寸（openCamera / negotiateFormat 写回）
   int width;
   int height;
   uint32_t fcc;
+  int stride;   // 每行字节数（含行尾填充）
+  int bottomUp; // 1 = 图像自下而上，需要垂直翻转
+  int negotiated; // 1 = 已协商过格式/尺寸，openCamera 直接沿用
   size_t buf;  // uintptr
 
   char* name;
@@ -50,6 +56,11 @@ typedef struct
 int openCamera(camera* cam, const char** errstr);
 void freeCamera(camera* cam);
 int listResolution(camera* cam, const char** errstr);
+// negotiateFormat 在设备支持的格式里挑一档（优先 cam->fcc，其次
+// NV12 → YUY2 → RGB24 → RGB32；分辨率优先精确匹配，否则就近），
+// 结果写回 cam->width/height/fcc/stride/bottomUp/negotiated。
+// 调用方据此决定帧缓冲区大小——**必须在 openCamera 之前调用**。
+int negotiateFormat(camera* cam, const char** errstr);
 int listCamera(cameraList* list, const char** errstr);
 int freeCameraList(cameraList* list, const char** errstr);
 
@@ -124,5 +135,6 @@ const static char* errGraphBuilder = "failed to build graph";
 const static char* errNoControl = "failed to control media";
 const static char* errTerminator = "failed to create graph terminator";
 const static char* errGetConfig = "failed to get config";
+const static char* errNoFormat = "camera provides no supported video format";
 
 #endif

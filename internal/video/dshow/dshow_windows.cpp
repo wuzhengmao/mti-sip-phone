@@ -12,8 +12,74 @@
 #include "dshow_windows.hpp"
 #include "_cgo_export.h"
 
-static const uint32_t FOURCC_NV12 = 0x3231564E; // 'NV12'
-static const uint32_t FOURCC_YUY2 = 0x32595559; // 'YUY2'
+static const uint32_t FOURCC_NV12 = 0x3231564E;  // 'NV12'
+static const uint32_t FOURCC_YUY2 = 0x32595559;  // 'YUY2'
+static const uint32_t FOURCC_RGB24 = 0xE436EB7D; // MEDIASUBTYPE_RGB24
+static const uint32_t FOURCC_RGB32 = 0xE436EB7E; // MEDIASUBTYPE_RGB32
+
+// formatRank 像素格式优先级（越小越优先）：NV12 → YUY2 → RGB24 → RGB32。
+// NV12/YUY2 是原生 YUV，省一次色彩空间转换；RGB 只作兼容兜底
+//（OBS 等虚拟摄像头常常只给 RGB）。
+static int formatRank(uint32_t fcc)
+{
+  switch (fcc)
+  {
+  case FOURCC_NV12:
+    return 0;
+  case FOURCC_YUY2:
+    return 1;
+  case FOURCC_RGB24:
+    return 2;
+  case FOURCC_RGB32:
+    return 3;
+  }
+  return 99;
+}
+
+// calcStride 计算每行字节数（含行尾填充）。biSizeImage 可用时以它为准
+//（驱动实际写出的行宽可能比"对齐后的最小宽度"更大），否则按紧密排列。
+static int calcStride(int width, int height, uint32_t fcc, LONG biSizeImage)
+{
+  switch (fcc)
+  {
+  case FOURCC_NV12:
+    // Y 平面：biSizeImage = strideY * height * 3 / 2
+    if (biSizeImage > 0 && height > 0)
+    {
+      int s = (int)((LONGLONG)biSizeImage * 2 / 3 / height);
+      if (s >= width)
+        return s;
+    }
+    return width;
+  case FOURCC_YUY2:
+    if (biSizeImage > 0 && height > 0)
+    {
+      int s = (int)(biSizeImage / height);
+      if (s >= width * 2)
+        return s;
+    }
+    return width * 2;
+  case FOURCC_RGB24:
+    if (biSizeImage > 0 && height > 0)
+    {
+      int s = (int)(biSizeImage / height);
+      if (s >= width * 3)
+        return s;
+      return width * 3;
+    }
+    return (width * 3 + 3) & ~3;
+  case FOURCC_RGB32:
+    if (biSizeImage > 0 && height > 0)
+    {
+      int s = (int)(biSizeImage / height);
+      if (s >= width * 4)
+        return s;
+      return width * 4;
+    }
+    return width * 4;
+  }
+  return width * 4;
+}
 
 // freeMediaType frees an AM_MEDIA_TYPE* allocated by GetStreamCaps.
 static void freeMediaType(AM_MEDIA_TYPE* mt)
@@ -320,10 +386,14 @@ int listResolution(camera* cam, const char** errstr)
         continue;
       }
 
-      cam->props[iProp].width = bmi->biWidth;
-      cam->props[iProp].height = bmi->biHeight;
+      cam->props[iProp].width = bmi->biWidth < 0 ? -bmi->biWidth : bmi->biWidth;
+      cam->props[iProp].height = bmi->biHeight < 0 ? -bmi->biHeight : bmi->biHeight;
       // Use subtype.Data1 for the FourCC; some drivers leave biCompression as 0.
       cam->props[iProp].fcc = mediaType->subtype.Data1;
+      cam->props[iProp].stride = calcStride(
+          cam->props[iProp].width, cam->props[iProp].height,
+          cam->props[iProp].fcc, bmi->biSizeImage);
+      cam->props[iProp].bottomUp = bmi->biHeight > 0 ? 1 : 0;
       freeMediaType(mediaType);
       iProp++;
     }
@@ -341,6 +411,79 @@ fail:
   safeRelease(&captureGraph);
   safeRelease(&captureFilter);
   safeRelease(&moniker);
+  return 1;
+}
+
+// negotiateFormat 在设备支持的能力里挑一档，写回
+// cam->width/height/fcc/stride/bottomUp，并置 cam->negotiated。
+//
+// 选择规则：格式上请求的 cam->fcc（非 0 且设备支持）最优先，否则按
+// NV12 → YUY2 → RGB24 → RGB32；同一格式内先找与请求分辨率完全一致的，
+// 没有就找最接近的（优先"不小于请求"里最小的一档，其次最大的一档）。
+// 必须在 openCamera 之前调用：调用方据此决定帧缓冲区大小。
+int negotiateFormat(camera* cam, const char** errstr)
+{
+  cam->negotiated = 0;
+
+  if (cam->props == nullptr || cam->numProps <= 0)
+  {
+    if (listResolution(cam, errstr) != 0)
+      return 0;
+  }
+  if (cam->props == nullptr || cam->numProps <= 0)
+  {
+    *errstr = errNoFormat;
+    return 0;
+  }
+
+  const int reqW = cam->width;
+  const int reqH = cam->height;
+  const uint32_t reqFcc = cam->fcc;
+  const long long reqArea = (long long)reqW * reqH;
+
+  int best = -1;
+  long long bestScore = 0;
+  for (int i = 0; i < cam->numProps; ++i)
+  {
+    const imageProp* p = &cam->props[i];
+    int rank = formatRank(p->fcc);
+    if (rank == 99)
+      continue;
+    if (reqFcc != 0 && p->fcc == reqFcc)
+      rank = -1;
+
+    long long resPart;
+    long long area = (long long)p->width * p->height;
+    if (p->width == reqW && p->height == reqH)
+      resPart = 0;
+    else if (reqW > 0 && reqH > 0 && p->width >= reqW && p->height >= reqH)
+      resPart = area - reqArea;                 // 够用：挑多出像素最少的
+    else if (reqW > 0 && reqH > 0)
+      resPart = 100000000LL + (reqArea - area); // 不够用：尽量挑最大的
+    else
+      resPart = area;                           // 没提要求：挑最小的
+
+    // 格式优先级压倒分辨率差异：rank 每级 1e9，resPart 最大约 2e6
+    long long score = (long long)(rank + 1) * 1000000000LL + resPart;
+    if (best < 0 || score < bestScore)
+    {
+      best = i;
+      bestScore = score;
+    }
+  }
+
+  if (best < 0)
+  {
+    *errstr = errNoFormat;
+    return 0;
+  }
+
+  cam->width = cam->props[best].width;
+  cam->height = cam->props[best].height;
+  cam->fcc = cam->props[best].fcc;
+  cam->stride = cam->props[best].stride;
+  cam->bottomUp = cam->props[best].bottomUp;
+  cam->negotiated = 1;
   return 1;
 }
 
@@ -392,9 +535,18 @@ int openCamera(camera* cam, const char** errstr)
     goto fail;
   }
 
+  // 采集格式：Go 侧在分配帧缓冲区之前已经调过 negotiateFormat（缓冲区
+  // 大小取决于协商结果）；没调过就在这里现场协商。
+  if (!cam->negotiated)
+  {
+    if (!negotiateFormat(cam, errstr))
+      goto fail;
+  }
+
   // Configure the capture pin format via IAMStreamConfig so the pin
   // negotiation succeeds for both FORMAT_VideoInfo and FORMAT_VideoInfo2.
   {
+    bool applied = false;
     IPin* capturePin = getPin(captureFilter, PINDIR_OUTPUT);
     if (capturePin != nullptr)
     {
@@ -423,12 +575,14 @@ int openCamera(camera* cam, const char** errstr)
             else if (mt->formattype == FORMAT_VideoInfo2)
               bmi = &((VIDEOINFOHEADER2*)mt->pbFormat)->bmiHeader;
 
-            if (bmi != nullptr &&
-                bmi->biWidth == cam->width &&
-                bmi->biHeight == cam->height &&
-                mt->subtype.Data1 == cam->fcc)
+            // biWidth/biHeight 可能是负数；比较用绝对值
+            bool match = bmi != nullptr &&
+                         (bmi->biWidth < 0 ? -bmi->biWidth : bmi->biWidth) == cam->width &&
+                         (bmi->biHeight < 0 ? -bmi->biHeight : bmi->biHeight) == cam->height &&
+                         mt->subtype.Data1 == cam->fcc;
+            if (match)
             {
-              streamConfig->SetFormat(mt);
+              applied = SUCCEEDED(streamConfig->SetFormat(mt));
               freeMediaType(mt);
               break;
             }
@@ -438,6 +592,11 @@ int openCamera(camera* cam, const char** errstr)
         safeRelease(&streamConfig);
       }
       safeRelease(&capturePin);
+    }
+    if (!applied)
+    {
+      *errstr = errNoFormat;
+      goto fail;
     }
   }
 
@@ -459,8 +618,13 @@ int openCamera(camera* cam, const char** errstr)
     AM_MEDIA_TYPE mediaType;
     memset(&mediaType, 0, sizeof(mediaType));
     mediaType.majortype = MEDIATYPE_Video;
+    // 必须与 SetFormat 协商出的 subtype 一致，否则 Connect 失败
     if (cam->fcc == FOURCC_NV12)
       mediaType.subtype = MEDIASUBTYPE_NV12;
+    else if (cam->fcc == FOURCC_RGB24)
+      mediaType.subtype = MEDIASUBTYPE_RGB24;
+    else if (cam->fcc == FOURCC_RGB32)
+      mediaType.subtype = MEDIASUBTYPE_RGB32;
     else
       mediaType.subtype = MEDIASUBTYPE_YUY2;
     // formattype left as GUID_NULL (wildcard) - accepts both VideoInfo and VideoInfo2
@@ -559,48 +723,71 @@ HRESULT STDMETHODCALLTYPE SampleGrabberCallback::SampleCB(double sampleTime, IMe
 HRESULT STDMETHODCALLTYPE SampleGrabberCallback::BufferCB(double sampleTime, BYTE* buf, LONG len)
 {
   BYTE* gobuf = (BYTE*)cam_->buf;
-  const int nPix = cam_->width * cam_->height;
-  if (len > nPix * 2)
+  const int w = cam_->width;
+  const int h = cam_->height;
+  const int nPix = w * h;
+  if (gobuf == nullptr || nPix <= 0)
+    return S_OK;
+
+  const int stride = cam_->stride > 0 ? cam_->stride : w * 2;
+
+  // 驱动实际给的字节数必须够一整帧（RGB 与 YUV 的周长口径不同，不能写死）。
+  // 不足说明驱动没按协商的格式出图：丢帧，绝不能越界读。
+  LONG need;
+  if (cam_->fcc == FOURCC_NV12)
+    need = (LONG)stride * h * 3 / 2;
+  else
+    need = (LONG)stride * h;
+  if (len < need)
   {
-    fprintf(stderr, "Wrong frame buffer size: %d > %d\n", len, nPix * 2);
+    fprintf(stderr, "Wrong frame buffer size: %ld < %ld\n", (long)len, (long)need);
     return S_OK;
   }
 
   if (cam_->fcc == FOURCC_NV12)
   {
-    // NV12: Y plane (nPix bytes) + interleaved UV plane (nPix/2 bytes).
-    // Convert to I420 planar: Y + U + V separate planes.
-    memcpy(gobuf, buf, nPix);
-    BYTE* uv = buf + nPix;
+    // NV12: Y 平面 + 交错的 UV 平面（UV 行宽同 Y 行），转成 I420 三平面。
+    for (int y = 0; y < h; ++y)
+      memcpy(gobuf + y * w, buf + y * stride, w);
+    const BYTE* uv = buf + stride * h;
     int ui = nPix;
     int vi = nPix + nPix / 4;
-    for (int i = 0; i < nPix / 2; i += 2)
+    for (int y = 0; y < h / 2; ++y)
     {
-      gobuf[ui++] = uv[i];
-      gobuf[vi++] = uv[i + 1];
+      const BYTE* row = uv + y * stride;
+      for (int x = 0; x < w / 2; ++x)
+      {
+        gobuf[ui++] = row[x * 2];
+        gobuf[vi++] = row[x * 2 + 1];
+      }
     }
   }
-  else
+  else if (cam_->fcc == FOURCC_YUY2)
   {
-    // YUY2: packed YUYV. Convert to I422 planar.
+    // YUY2: 打包的 YUYV，转成 I422 三平面（色度不降采样）。
     int yi = 0;
     int cbi = nPix;
     int cri = cbi + cbi / 2;
-    for (int y = 0; y < cam_->height; ++y)
+    for (int y = 0; y < h; ++y)
     {
-      int j = y * cam_->width * 2;
-      for (int x = 0; x < cam_->width / 2; ++x)
+      const BYTE* row = buf + y * stride;
+      for (int x = 0; x < w / 2; ++x)
       {
-        gobuf[yi] = buf[j];
-        gobuf[cbi] = buf[j + 1];
-        gobuf[yi + 1] = buf[j + 2];
-        gobuf[cri] = buf[j + 3];
-        j += 4;
+        gobuf[yi] = row[x * 4];
+        gobuf[cbi] = row[x * 4 + 1];
+        gobuf[yi + 1] = row[x * 4 + 2];
+        gobuf[cri] = row[x * 4 + 3];
         yi += 2;
         cbi++;
         cri++;
       }
     }
+  }
+  else
+  {
+    // RGB24 / RGB32：原样拷给 Go 侧转换。BGR 字节序、行填充、
+    // 自下而上的翻转都在 Go 的 bgrToI420 里处理（转换逻辑可单测）。
+    memcpy(gobuf, buf, (size_t)stride * h);
   }
 
   imageCallback((size_t)cam_);

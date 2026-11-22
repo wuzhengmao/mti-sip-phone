@@ -660,34 +660,48 @@ func ringBorderFlash(hwnd uintptr, stop <-chan struct{}) {
 // 进程过滤必不可少：其他进程窗口标题可能包含应用名（如浏览器标签页
 // "MTI 软电话 测试页面 - Edge"），误匹配会导致可见性误判
 // （主窗口隐藏却被判为可见——bug 修复）。
+//
+// ⚠️ 这里**不能用 EnumWindows + syscall.NewCallback**（2026-11-22 闪退的根因）：
+// NewCallback 占的是 Go 运行期固定大小的回调表（cb_max=2000），**永不释放**；
+// 而下面这种**捕获了变量**的闭包每次调用都是新的 funcval，Go 的去重（同 funcval
+// 复用同一槽）失效 → 每查一次标题就永久占掉一个槽。用满即
+// throw("too many callback functions")——进程当场消失、只剩 crash.log。
+// 本函数被窗口摆放/定位的重试循环高频调用（一通视频电话几十次，跑一天必爆：
+// 2026-11-22 的现场就是第 20 通视频电话时炸的）。
+//
+// 现在改为直接走**窗口链表**（GetTopWindow + GetWindow(GW_HWNDNEXT)）：与
+// EnumWindows 枚举的是同一批顶层窗口（含不可见的——本进程隐藏到托盘的主窗口
+// 就是靠这个找得到的），但**一个回调槽都不占**。
 func findWindowByTitlePrefix(prefix string) uintptr {
 	user32 := syscall.NewLazyDLL("user32.dll")
-	enumWindows := user32.NewProc("EnumWindows")
+	getTopWindow := user32.NewProc("GetTopWindow")
+	getWindow := user32.NewProc("GetWindow")
 	getWindowText := user32.NewProc("GetWindowTextW")
 	getWindowThreadProcessID := user32.NewProc("GetWindowThreadProcessId")
 	currentPID := os.Getpid()
 
-	var found uintptr
-	cb := syscall.NewCallback(func(hwnd syscall.Handle, lParam uintptr) uintptr {
+	// GetTopWindow(GetDesktopWindow())：桌面窗口的第一个子窗口 = 顶层窗口链表头
+	desktop, _, _ := user32.NewProc("GetDesktopWindow").Call()
+	hwnd, _, _ := getTopWindow.Call(desktop)
+	var buf [256]uint16
+	for hwnd != 0 {
 		// 仅匹配本进程窗口
 		var pid uint32
-		getWindowThreadProcessID.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&pid)))
-		if int(pid) != currentPID {
-			return 1 // 继续枚举
+		getWindowThreadProcessID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if int(pid) == currentPID {
+			n, _, _ := getWindowText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+			if n != 0 && strings.HasPrefix(syscall.UTF16ToString(buf[:n]), prefix) {
+				return hwnd
+			}
 		}
-		buf := make([]uint16, 256)
-		n, _, _ := getWindowText.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&buf[0])), 256)
-		if n == 0 {
-			return 1 // 继续枚举
+		// GW_HWNDNEXT = 2：Z 序里的下一个顶层窗口
+		next, _, _ := getWindow.Call(hwnd, 2)
+		if next == hwnd {
+			break // 防御：指针成环时别转圈
 		}
-		if strings.HasPrefix(syscall.UTF16ToString(buf[:n]), prefix) {
-			found = uintptr(hwnd)
-			return 0 // 停止枚举
-		}
-		return 1
-	})
-	enumWindows.Call(cb, 0)
-	return found
+		hwnd = next
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,10 @@
 package video
 
-import "context"
+import (
+	"context"
+
+	"mti-sip-phone/internal/logx"
+)
 
 // CameraInfo 一个摄像头设备。
 //
@@ -23,10 +27,31 @@ type Camera interface {
 
 // ListCameras 枚举摄像头。可能耗时（V4L2 逐个探测 / DirectShow 枚举），
 // 调用方必须放进后台 goroutine（与 audio.Manager.Devices 的约定一致）。
-func ListCameras() ([]CameraInfo, error) { return listCameras() }
+//
+// 有采集后端时**总是**多给一项「内置测试画面（彩条）」（见 camera_testpattern.go）：
+// 没有摄像头 / 摄像头被占用 / 虚拟摄像头格式不兼容时，仍能验证整条视频链路。
+// 系统枚举失败也不影响它——此时只返回测试画面并把失败记进日志。
+func ListCameras() ([]CameraInfo, error) {
+	cams, err := listCameras()
+	if !cameraSupported() {
+		return cams, err
+	}
+	if err != nil {
+		logx.Logger().Warn("枚举摄像头失败，仅提供内置测试画面", "err", err)
+		cams = nil
+	}
+	out := make([]CameraInfo, 0, len(cams)+1)
+	out = append(out, cams...)
+	out = append(out, CameraInfo{ID: TestPatternID, Name: TestPatternName})
+	return out, nil
+}
 
 // OpenCamera 打开指定摄像头；id 为空时取第一个可用设备。
+// 内置测试画面（TestPatternID / TestPatternName）走本地生成，不碰任何硬件。
 func OpenCamera(id string, w, h, fps int) (Camera, error) {
+	if id == TestPatternID || id == TestPatternName {
+		return newTestPatternCamera(w, h, fps), nil
+	}
 	return openCamera(id, w, h, fps)
 }
 

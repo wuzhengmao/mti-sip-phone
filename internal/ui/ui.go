@@ -2111,6 +2111,16 @@ func (a *App) onEvent(ev core.Event) {
 			a.loadUpdateConfigIntoForm()
 		}
 
+	case "system.config":
+		// 配置变化（账户由 URI 拉起 / 网页 PatchAccount / 托盘登录注销 / 本页保存，
+		// 均经 core.UpdateAccount 广播）：账户段回填配置页表单，让 GUI 配置页与
+		// 网页控制台保持一致（REQ-ACC-024）。
+		if data, ok := ev.Data.(map[string]any); ok {
+			if section, _ := data["section"].(string); section == "account" {
+				a.loadAccountIntoForm()
+			}
+		}
+
 	case "system.autoAnswer":
 		// 自动接听开关变化（本地按钮点击或网页 system.setAutoAnswer 设置）
 		if st, ok := ev.Data.(core.AutoAnswerState); ok {
@@ -2166,7 +2176,9 @@ func (a *App) onEvent(ev core.Event) {
 			a.localVideoEver = false
 			a.videoSized = false
 			a.setCallUI(uiRinging, call)
-			if a.audioMgr != nil {
+			// 立即自动接听（本地开关 / answer-after=0）不播振铃音：话机马上会
+			// 自动接通并播"嘀"，振铃音既没必要、又会和"嘀"抢提示音设备。
+			if a.audioMgr != nil && !call.AutoAnswer {
 				a.audioMgr.PlayRing()
 			}
 		}
@@ -2275,9 +2287,11 @@ func (a *App) onEvent(ev core.Event) {
 			a.activeCall = call
 			a.savedNumber = call.Remote
 			a.setCallUI(uiInCall, call)
-			// 通话建立：停止振铃音（含本地回铃音）
+			// 通话建立：停止振铃音（含本地回铃音）。立即自动接听的通话没播过
+			// 振铃音，且接通「嘀」是在流设备之前播的——这里再 StopRing 会把「嘀」
+			// 一起停掉，故自动接听不调（手动/延迟接听照旧停振铃）。
 			a.ringbackOn = false
-			if a.audioMgr != nil {
+			if a.audioMgr != nil && !call.AutoAnswer {
 				a.audioMgr.StopRing()
 			}
 		}

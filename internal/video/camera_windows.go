@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/mediadevices/pkg/frame"
 	"github.com/pion/mediadevices/pkg/io/video"
 	"github.com/pion/mediadevices/pkg/prop"
 
@@ -84,35 +83,35 @@ func openCamera(id string, w, h, fps int) (Camera, error) {
 	}
 	drv := dshow.NewDevice(target)
 
-	// 依次尝试像素格式：NV12（原生 4:2:0，无需色度重采样）→ YUY2（兼容性最好）。
+	// 格式与分辨率都由 C 侧在设备支持的能力里协商回退：
+	// 格式 NV12 → YUY2 → RGB24 → RGB32（RGB 是 OBS 这类虚拟摄像头的兜底），
+	// 分辨率优先精确匹配、否则就近选择。
 	//
-	// ⚠️ 必须逐个试：DirectShow 侧用 ISampleGrabber::SetMediaType 固定格式，
-	// 摄像头不支持该格式时**整个采集链路直接失败**。很多 USB 摄像头只提供
-	// YUY2/MJPEG，固定用 NV12 会一台都打不开——表现为「本地回显和发送都没有，
-	// 但远端视频正常」（接收链路与摄像头无关）。
-	var lastErr error
-	for _, ff := range []frame.Format{frame.FormatNV12, frame.FormatYUY2} {
-		if err := drv.Open(); err != nil {
-			lastErr = fmt.Errorf("打开设备失败（可能被其他程序占用）: %w", err)
-			continue
-		}
-		reader, err := drv.VideoRecord(prop.Media{
-			Video: prop.Video{
-				Width:       w,
-				Height:      h,
-				FrameRate:   float32(fps),
-				FrameFormat: ff,
-			},
-		})
-		if err != nil {
-			lastErr = fmt.Errorf("以 %s 格式启动采集失败: %w", ff, err)
-			_ = drv.Close()
-			continue
-		}
-		logx.Logger().Info("摄像头已打开", "id", id, "格式", string(ff), "请求", fmt.Sprintf("%dx%d@%d", w, h, fps))
-		return &windowsCamera{drv: drv, reader: reader, w: w, h: h, fps: fps}, nil
+	// ⚠️ 只尝试一次、不再由 Go 侧按格式循环重开：协商已经覆盖了
+	// "摄像头只支持 YUY2/RGB" 的情况，反复 Open/Close 反而更慢。
+	if err := drv.Open(); err != nil {
+		return nil, fmt.Errorf("打开设备失败（可能被其他程序占用）: %w", err)
 	}
-	return nil, fmt.Errorf("启动摄像头采集失败（已依次尝试 NV12 / YUY2）: %w", lastErr)
+	reader, err := drv.VideoRecord(prop.Media{
+		Video: prop.Video{
+			Width:     w,
+			Height:    h,
+			FrameRate: float32(fps),
+			// FrameFormat 留空 = 由驱动按优先级挑
+		},
+	})
+	if err != nil {
+		_ = drv.Close()
+		return nil, fmt.Errorf("启动摄像头采集失败: %w", err)
+	}
+	// 实际协商结果可能与请求不同（虚拟摄像头常常只给固定几档尺寸）；
+	// Format() 必须上报实际值，否则编码器会按错误尺寸建、读到越界内存。
+	info := drv.Info()
+	logx.Logger().Info("摄像头已打开",
+		"id", id, "格式", string(info.Format),
+		"实际", fmt.Sprintf("%dx%d@%d", info.Width, info.Height, fps),
+		"请求", fmt.Sprintf("%dx%d@%d", w, h, fps))
+	return &windowsCamera{drv: drv, reader: reader, w: info.Width, h: info.Height, fps: fps}, nil
 }
 
 func (c *windowsCamera) Format() (w, h, fps int) { return c.w, c.h, c.fps }
@@ -132,6 +131,10 @@ func (c *windowsCamera) ReadFrame(ctx context.Context) (*YUV420P, error) {
 	}
 	if yc, ok := img.(*image.YCbCr); ok {
 		return ycbcrToI420(yc), nil
+	}
+	// RGB24/RGB32（DirectShow 的 BGR 字节序，可能带行填充、可能自下而上）
+	if raw, ok := img.(*dshow.RawFrame); ok {
+		return bgrToI420(raw.Pix, raw.Stride, raw.Width, raw.Height, raw.BPP, raw.BottomUp), nil
 	}
 	if rgba, ok := img.(*image.RGBA); ok {
 		b := rgba.Bounds()
