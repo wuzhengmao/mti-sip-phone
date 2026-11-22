@@ -64,6 +64,15 @@ type VideoEngine struct {
 	sendEnabled atomic.Bool // 本次通话是否推送本地视频（普通接听 = false）
 	previewOn   atomic.Bool // 需求 7：本地回显开关（**只管本地显示，不影响推向远端**）
 	holdTx      atomic.Bool // 对端保持
+	// captureFrameAt 最近一帧**真实采集帧**的时间（UnixNano，0 = 本次通话还没出过帧）。
+	// 占位画面据此判断"该发视频但摄像头没有出帧"（打不开/打开后无帧），见 placeholderNeeded。
+	captureFrameAt atomic.Int64
+	// 冻结帧：最近一帧真实采集画面的副本。摄像头停帧时占位循环发它而不是灰块——
+	// 静态虚拟摄像头（OBS 等）只在画面变化时出帧，发灰块会把真实画面覆盖掉。
+	freezeMu sync.Mutex
+	freeze   *video.YUV420P
+	// startAt 视频引擎启动时间（Start 里设，占位画面的宽限判断用）。
+	startAt time.Time
 	// localWantedFn 界面回显之外的本地帧消费者（网页订阅本地画面，REQ-VIDEO-009）
 	localWantedFn atomic.Pointer[func() bool]
 
@@ -380,7 +389,7 @@ func (v *VideoEngine) ApplyAnswer(info *MediaInfo) bool {
 }
 
 // setNegotiated 记录协商结果。answerFMTP 是 answer 里要回给对端的 fmtp
-//（packetization-mode 已按对端 offer 取值，见 answerVideoFMTP）。
+// （packetization-mode 已按对端 offer 取值，见 answerVideoFMTP）。
 func (v *VideoEngine) setNegotiated(c VideoCodec, peerPT uint8, answerFMTP string) {
 	v.codecMu.Lock()
 	v.codec = c
@@ -395,6 +404,7 @@ func (v *VideoEngine) setNegotiated(c VideoCodec, peerPT uint8, answerFMTP strin
 
 // Start 启动视频收发（确定远端地址后调用）。
 func (v *VideoEngine) Start() {
+	v.startAt = time.Now()
 	v.wg.Add(3)
 	go v.recvLoop()
 	go v.decodeLoop()
@@ -430,16 +440,88 @@ const (
 // 连视频窗口都不出现"。发一路占位画面即可让对端正常回送画面。
 //
 // 只在没有摄像头时运行：有摄像头时由采集循环发真帧（`sendEnabled` 为真→这里让位）。
+// placeholderNeeded 当前是否需要由占位画面代替真帧发送。
+//
+// 口径（REQ-VIDEO-005）：
+//   - 关闭视频 / 对端保持：不需要；
+//   - 摄像头被禁用（sendEnabled=false）：需要（原有行为）；
+//   - **要发视频但采集端没有出帧**（摄像头打不开、打开后一帧都没有、驱动中途卡死）：
+//     宽限期后需要。历史上这里只看 sendEnabled，摄像头"打不开"时一个包都不发，
+//     而对端（FreeSWITCH 等）要**收到本腿有效媒体**才把发送目标切到实际源地址，
+//     于是本端既发不出也收不到（表现是"两边都看不到、视频窗口都不出现"）。
+func (v *VideoEngine) placeholderNeeded() bool {
+	if !v.sendEnabled.Load() {
+		return true // 摄像头禁用：与从前一致，一直发占位
+	}
+	const grace = 2 * time.Second
+	if ts := v.captureFrameAt.Load(); ts != 0 {
+		return time.Since(time.Unix(0, ts)) > grace
+	}
+	return time.Since(v.startAt) > grace
+}
+
+// stashFreezeFrame 记下最后一帧真实采集画面。
+//
+// 必须拷一份：编码器（尤其 libvpx）可能改写传给它的源缓冲，而且采集循环下一轮
+// 就会换新帧。摄像头停帧时占位循环拿它顶上，避免灰块把真实画面覆盖掉。
+func (v *VideoEngine) stashFreezeFrame(f *video.YUV420P) {
+	if f == nil || len(f.Y) == 0 {
+		return
+	}
+	v.freezeMu.Lock()
+	defer v.freezeMu.Unlock()
+	if v.freeze == nil || v.freeze.W != f.W || v.freeze.H != f.H {
+		v.freeze = video.NewYUV420P(f.W, f.H)
+	}
+	copy(v.freeze.Y, f.Y)
+	copy(v.freeze.U, f.U)
+	copy(v.freeze.V, f.V)
+}
+
+// freezeFrame 取冻结帧的一份拷贝（本次通话还没有真实帧时返回 nil）。
+// dst 用于复用缓冲，避免每次编码都分配一整帧。
+func (v *VideoEngine) freezeFrame(dst **video.YUV420P) *video.YUV420P {
+	v.freezeMu.Lock()
+	defer v.freezeMu.Unlock()
+	if v.freeze == nil {
+		return nil
+	}
+	if *dst == nil || (*dst).W != v.freeze.W || (*dst).H != v.freeze.H {
+		*dst = video.NewYUV420P(v.freeze.W, v.freeze.H)
+	}
+	copy((*dst).Y, v.freeze.Y)
+	copy((*dst).U, v.freeze.U)
+	copy((*dst).V, v.freeze.V)
+	return *dst
+}
+
+// newGrayFrame 生成一帧静止深灰的 I420 占位画面。
+func newGrayFrame(w, h int) *video.YUV420P {
+	f := video.NewYUV420P(w, h)
+	for i := range f.Y {
+		f.Y[i] = 0x40 // 深灰
+	}
+	for i := range f.U {
+		f.U[i] = 0x80
+	}
+	for i := range f.V {
+		f.V[i] = 0x80
+	}
+	return f
+}
+
 func (v *VideoEngine) placeholderLoop() {
 	defer v.wg.Done()
 	t := time.NewTicker(time.Second / placeholderFPS)
 	defer t.Stop()
 
 	var (
-		enc      video.Encoder
-		encCodec string
-		frame    *video.YUV420P
-		idx      int
+		enc        video.Encoder
+		encCodec   string
+		encW, encH int            // 编码器的**编码尺寸**（H263 会小于帧尺寸）
+		gray       *video.YUV420P // 深灰占位帧（复用）
+		frozen     *video.YUV420P // 冻结帧的复用缓冲
+		idx        int
 	)
 	defer func() {
 		if enc != nil {
@@ -453,41 +535,55 @@ func (v *VideoEngine) placeholderLoop() {
 			return
 		case <-t.C:
 		}
-		if !v.enabled.Load() || v.sendEnabled.Load() || v.holdTx.Load() {
-			continue // 关闭视频 / 有摄像头在发真帧 / 对端保持：不需要占位画面
+		if !v.enabled.Load() || v.holdTx.Load() || !v.placeholderNeeded() {
+			continue // 关闭视频 / 对端保持 / 有真帧在发：不需要占位画面
 		}
 		rc, ok := v.NegotiatedCodec()
 		if !ok || !v.hasRemote() {
 			continue // 还没协商出编码 / 还不知道对端地址
 		}
-		if enc == nil || encCodec != rc.Name {
+
+		// 优先发**最后一帧真实画面**：静态虚拟摄像头（OBS 这类）只在画面变化时
+		// 出帧，发灰块会把真实画面覆盖掉。摄像头被禁用时不发冻结帧——那意味着
+		// 用户本就不想让对方看到画面，发一张冻结的旧图反而误导。
+		var src *video.YUV420P
+		if v.sendEnabled.Load() {
+			src = v.freezeFrame(&frozen)
+		}
+		frameW, frameH := placeholderW, placeholderH
+		if src != nil {
+			frameW, frameH = src.W, src.H
+		}
+		w, h := frameW, frameH
+		if rc.Name == videoCodecH263 {
+			// H.263 只吃标准尺寸，缩到能容纳的最大档（同采集路径）
+			w, h = standardH263Size(w, h)
+		}
+		if enc == nil || encCodec != rc.Name || encW != w || encH != h {
 			if enc != nil {
 				enc.Close()
-				enc, frame = nil, nil
-			}
-			w, h := placeholderW, placeholderH
-			if rc.Name == videoCodecH263 {
-				// H.263 只吃标准尺寸，缩到能容纳的最大档（同采集路径）
-				w, h = standardH263Size(w, h)
+				enc = nil
 			}
 			e, err := video.NewEncoder(rc.Name, w, h, placeholderFPS, placeholderBps)
 			if err != nil {
 				logx.Logger().Warn("占位画面编码器创建失败", "codec", rc.Name, "err", err)
 				continue
 			}
-			f := video.NewYUV420P(w, h)
-			for i := range f.Y {
-				f.Y[i] = 0x40 // 深灰
+			enc, encCodec, encW, encH = e, rc.Name, w, h
+			if src != nil {
+				logx.Logger().Info("摄像头已停帧，继续发送最后一帧静态画面",
+					"codec", rc.Name, "size", fmt.Sprintf("%dx%d", frameW, frameH), "fps", placeholderFPS)
+			} else {
+				logx.Logger().Info("摄像头不可用，改为发送占位画面（静止深灰，让对端正常回送画面）",
+					"codec", rc.Name, "size", fmt.Sprintf("%dx%d", w, h), "fps", placeholderFPS)
 			}
-			for i := range f.U {
-				f.U[i] = 0x80
+		}
+		frame := src
+		if frame == nil {
+			if gray == nil || gray.W != encW || gray.H != encH {
+				gray = newGrayFrame(encW, encH)
 			}
-			for i := range f.V {
-				f.V[i] = 0x80
-			}
-			enc, encCodec, frame = e, rc.Name, f
-			logx.Logger().Info("摄像头不可用，改为发送占位画面（静止深灰，让对端正常回送画面）",
-				"codec", rc.Name, "size", fmt.Sprintf("%dx%d", w, h), "fps", placeholderFPS)
+			frame = gray
 		}
 		// 首个画面即关键帧，之后每秒一个（对端中途请求关键帧也走 forceKey）
 		force := v.forceKey.Swap(false) || idx == 0 || idx%int(placeholderFPS) == 0
@@ -1225,6 +1321,10 @@ func (v *VideoEngine) captureLoop(ctx context.Context) {
 				"尺寸", fmt.Sprintf("%dx%d", yuv.W, yuv.H))
 		}
 		frames++
+		// 记下真实采集帧的时间与画面：占位置循环据此让位/接管，
+		// 并在停帧时继续发送**最后一帧真实画面**而不是灰块（见 freezeFrame）
+		v.captureFrameAt.Store(time.Now().UnixNano())
+		v.stashFreezeFrame(yuv)
 
 		// 发送本地视频：需要 SDP 已协商出编码；没协商时只做本地回显
 		if v.enabled.Load() && v.sendEnabled.Load() && !v.holdTx.Load() {

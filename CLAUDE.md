@@ -179,7 +179,8 @@ artifact，用 `release.sh --no-build --no-darwin` 一次性打包上传）—�
   `x86_64-w64-mingw32-gcc` 别名，`build.sh`/`build-libs` 的 `command -v` 探测命中的就是它
   （容器内编库与链接同为 clang，自洽）；而本机 WinLibs 是 **libstdc++**——链接容器产库必炸
   （`undefined reference to std::__1::…`，_1 就是 libc++ 的命名空间）。**本机跑过
-  `docker/build.sh --libs` 之后，本机只能跑测试，构建一律走容器**（`docker\build.bat`）。
+  `docker/build.sh --libs` 之后，本机只能跑测试，构建一律走容器**（`docker\build.bat`；
+  **测试构建用 `docker\build.bat --target windows-amd64`**，几十秒出完整版 + 无 UI 版）。
 
 **交叉编译说明**：fyne 的 OpenGL 绑定依赖 CGO，需要**目标平台**的 gcc 工具链。
 
@@ -872,10 +873,14 @@ Windows 宿主上 i686 工具链通常不在 PATH 里，两个脚本都按 `buil
 - **build.bat（cmd 解析）**：`if (...)` 块内的 `echo` 文本不要同时出现括号与尾部 `...`——cmd 会把 `(...)` 当命令组，报「此时不应有 ...。」并中断整个构建（不回显 errorlevel）。多分支输出用 `goto` 标签而不要塞进 if/else 块。
 - **平台专有文件在别的平台上根本不参与编译，本机的绿灯说明不了任何事**：`*_linux.go`（以及 `_other.go`）被构建约束排除，Windows 上的 `build.bat`、`go test`、`go vet` **全都看不见它们**。踩过：`internal/ui/topmost_linux.go` 用了 `sync`/`atomic` 却没写进 import（2026-10，窗口位置记忆那次加的代码），Windows 侧一路正常，用户跑到 Linux 上 `build.sh` 才报 `undefined: sync`。**改了 linux 专有文件必须到 Linux 上编一次再提交**。Windows 上能做的最小交叉检查是 `GOOS=linux CGO_ENABLED=0 go build -tags noaudio ./internal/...`（只覆盖不带 cgo 的包；`internal/ui` 因 fyne 依赖 cgo 查不到，只能靠 Linux 构建）。另外可以机械扫一遍：找出「用了 `xxx.` 却没 import」的文件（写个一次性脚本比对 import 列表即可，比逐个 file 目测可靠）。
 - **32 位 Win32 调用**：`SetWindowLongPtrW` / `GetWindowLongPtrW` 是 **64 位专属导出**，32 位 user32.dll 里没有该符号，`LazyProc.Call` 找不到过程会直接 panic；GUI 子系统（`-H=windowsgui`）无控制台，panic 无任何可见输出，表现为「一操作就静默崩溃」。`topmost_windows.go` 的 `setCallWindowClamp` 用 `Find()` 失败回退到 `SetWindowLongW`（32 位 LONG_PTR 与 LONG 同宽，语义等价）。新增任何 Win32 调用前先确认该导出在 32 位下存在。
+- **`syscall.NewCallback` 的槽位是**全局有限**的，用满即进程当场死亡**（2026-11-22 接视频电话闪退的根因）：Go 运行期的 Windows 回调表固定 **2000 个槽**（`runtime/zcallback_windows.go` 的 `cb_max = 2000`），**永不释放**；用满时 `compileCallback` 直接 `throw("too many callback functions")`——不是 panic，是**致命错误**：进程立刻消失，只剩 `crash.log`（栈顶就是 `runtime.throw` ← `syscall.compileCallback` ← `syscall.NewCallback`）。**去重只对"不捕获变量"的函数值生效**（顶层函数/无捕获闭包的 funcval 是静态的，重复 `NewCallback` 复用同一槽）；**一旦闭包捕获了变量，每次调用都是新的 funcval → 每次都占一个新槽**。所以「在函数里 `NewCallback(func(...){...捕获了局部变量...})`」这种写法是定时炸弹：`findWindowByTitlePrefix`（按标题找窗口）曾这么写，被窗口摆放/定位的重试循环高频调用（一通视频电话几十次查询），**跑一天把 2000 槽用满，第 20 通视频电话时炸**。现在它改走窗口链表（`GetTopWindow(GetDesktopWindow())` + `GetWindow(hwnd, GW_HWNDNEXT)`）——与 `EnumWindows` 枚举同一批顶层窗口（含不可见的），**不占任何回调槽**。**新增 Win32 回调一律写成"顶层函数 + 包级状态"或干脆不用回调**；确实需要枚举窗口就用上面的链表遍历。回归测试在 `internal/ui/topmost_windows_test.go`（`TestFindWindowByTitlePrefixDoesNotLeakCallbackSlots` 连查 2500 次）。
+  另有一条相关坑：**`GetWindowTextW` 对本进程的窗口会发 `WM_GETTEXT`（SendMessage）**，目标线程不泵消息就一直等——生产里是 GLFW 主线程在泵所以没事，但**单元测试里自建窗口必须建在一条会泵消息的线程上**（`runtime.LockOSThread` + `PeekMessage` 循环），否则测试进程会卡死在查找里（表现是几个线程都停在 `WaitForSingleObjectEx`）。
 - **Linux 桌面后端：Wayland + libdecor（必读）**：`internal/ui/glfw_linux.go` 的 `prepareGLFW()`（在 `ui.Run()` 开头调用，必须早于第一个窗口创建）做两件事：
   - **关闭 libdecor**（`glfw.InitHint(glfw.WaylandLibdecor, glfw.WaylandDisableLibdecor)`）：GLFW 在 Wayland 下默认优先用它画装饰，而 libdecor 释放 frame 时先销毁 xdg_toplevel、后销毁 decoration，违反 xdg-decoration 协议，wlroots 0.17+ 的合成器（labwc/sway）会判定协议错误并**断开该客户端的 Wayland 连接**。连锁反应极具迷惑性：连接已死 → 新建窗口的 EGL 建面必然失败（报错文案是假失败的 `EGL: Failed to create window surface: Success`）→ 而 go-gl 绑定的 `acceptError` 会把 PlatformError **吞成 nil error**，Fyne 因此留下没有 viewport 的僵尸窗口（通话面板显示不出来、之后主窗体也拉不起来），同时主循环卡死在 `glfwPollEvents`，托盘退出与 SIGTERM 全失效（只能 kill -9），但 SIP/WS goroutine 照常工作。
   - **Wayland 会话 + X 显示真的可连接时，把后端固定为 X11**（`os.Setenv("FYNE_PLATFORM","x11")`，探测用 `x11DisplayAvailable()`）：Wayland 协议不允许客户端自定位窗口、去装饰、自行置顶，通话面板只能居中带标题栏；且新映射窗口拿不到指针焦点（合成器防抢焦点，`RequestFocus` 被拒），空窗期里 fyne 的指针位置停在旧值上，**点任何位置都会按旧坐标命中控件**（实测表现为刚弹出时点「接听」却挂断）。走 X11（Xwayland）后这些按 X11 语义正常工作。用户已设 `FYNE_PLATFORM` 时不覆盖；无 `DISPLAY` 或连不上（Xwayland 未运行）时回落原生 Wayland。
   **排查用 `FYNE_PLATFORM=x11|wayland` 强制后端**（Fyne 自带开关，会转成 GLFW 平台提示）；`env -u WAYLAND_DISPLAY` **无效**——GLFW 平台探测失败后会回落到 libwayland 的默认 `wayland-0`，仍旧走 Wayland。
+- **视频双向不通，先看"本端有没有在发"**（2026-11-22 真机定位）：SDP 一起协商了音视频，不代表媒体路径一样——音频/视频是**两对独立的 RTP 端口**，各有各的 socket、NAT 映射与服务端的媒体锁定（latching）状态。更关键的是**对端（FreeSWITCH 等 B2BUA）要收到本腿的有效媒体，才把发送目标切到实际观察到的源地址**（对称 RTP / NAT 场景）：本端这条腿一个视频包都不发（摄像头打不开、打开后不出帧、被占用）→ 对端一直把画面发往我们收不到的宣告地址 → **表现为"两边都黑、视频窗口都不出现"**，很容易误判成"服务器不转发视频"（实测 FreeSWITCH 转发完全正常）。排查顺序：① 本端有没有出帧/发包（`视频媒体统计 tx`）；② 对端有没有收到（FreeSWITCH `fs_cli -x "uuid_dump <uuid>"` 看 `rtp_video_in/out_*`）；③ 本机同开两个实例互打时注意**同一个物理摄像头只能一个进程出帧**（另一个进程"打开成功"但一帧都没有），要两个视频源就用**内置测试画面**（`builtin:test-pattern`，见 internal/video/camera_testpattern.go）或两个不同的设备。摄像头打不开/不出帧时，**占位画面会在 2 秒宽限后接管发送**（REQ-VIDEO-005），保证对端能锁定本端媒体地址。
+- **摄像头停帧时占位循环发的是「最后一帧真实画面」，不是灰块**（REQ-VIDEO-018，改 `placeholderLoop` 前必读）：OBS 这类**静态虚拟摄像头只在画面变化时出帧**（实测 12 秒只有 1 帧），旧逻辑 2 秒宽限后发 320×240 深灰块，会把对端的真实画面**覆盖掉**（本地回显仍显示静态图，很容易误判成"链路正常"）。现在 `captureLoop` 每帧 `stashFreezeFrame`（**必须拷贝**——libvpx 可能改写传给它的源缓冲），占位循环优先 `freezeFrame` 再编码；只有"本次通话一帧都没出过"或**摄像头被禁用**时才发灰块（禁用时发冻结帧会误导）。⚠️ **编码器必须按冻结帧的尺寸建，尺寸变了要重建**（`encW/encH` 参与重建判断）：输入比编码尺寸小会被 `sp_enc_encode` 拒掉（`inW < e->w` 返回 -2），大则只读左上角（裁切）——按错误尺寸建就是画面被裁或压根发不出。
 - **视频：answer 必须复用对端的 PT 号**。原来 `negotiateSDP` 返回本地 PT 直接拿去生成 answer，
   音频因为 PCMA/PCMU 是静态 8/0 侥幸无事；视频全是动态 PT（本端固定 98–101），按本地号回会协商串味。
   现在 `Engine.activePT` 记录「线上实际使用的号」（offerer=本端号，answerer=对端号）。
@@ -1158,10 +1163,8 @@ Windows 宿主上 i686 工具链通常不在 PATH 里，两个脚本都按 `buil
   H264 的 FU-A 重组缓冲里留着丢包前的分片，不重置会让丢包后的分片续接上去，
   拼出一个"缝合怪" NAL——解码器照单全收，画面就是花屏。同时发 PLI 催对端出 IDR，
   通常只黑几十毫秒。
-- **视频：Windows 摄像头必须按 NV12 → YUY2 逐个格式试**。DirectShow 侧用
-  `ISampleGrabber::SetMediaType` 固定格式，摄像头不支持就**整条采集链路失败**。
-  很多 USB 摄像头只给 YUY2，固定 NV12 会一台都打不开——症状是「本地回显和发送
-  都没有，但远端视频正常」（接收链路与摄像头无关）。
+- **视频：Windows 摄像头的格式与分辨率统一由 C 侧协商（`negotiateFormat`），不要再在 Go 侧按格式循环重开设备**（REQ-VIDEO-017）。DirectShow 用 `ISampleGrabber::SetMediaType` 固定格式，摄像头不支持**整条采集链路就失败**；旧实现只在 Go 侧依次试 NV12→YUY2，且要求分辨率与配置**精确相等**，于是 OBS 这类只给 RGB 或只给固定几档尺寸的虚拟摄像头一台都起不来（症状：本地回显和发送都没有，但远端视频正常——接收链路与摄像头无关）。现在的规则：格式 **NV12 → YUY2 → RGB24 → RGB32**（RGB 自动转 I420，注意 DirectShow 是 **BGR** 字节序、行尾可能按 4 字节填充、`biHeight > 0` 表示**自下而上**需要翻转），分辨率**优先精确、否则就近**（优先不小于请求的最小档）。**帧缓冲大小取决于协商结果**，所以顺序是 `negotiateFormat` → 按 `stride/height` 分配 → `openCamera`，不能颠倒；实际尺寸必须经 `Format()` 与帧的 `W/H` 上报（编码器按实际尺寸建，否则越界读崩溃）。
+- **视频：摄像头的实际分辨率可能与配置不同**，配置里那一档设备没有时就近回退（REQ-VIDEO-017）。排查「画面模糊/清晰度不对」先看「摄像头已打开」日志里的「实际」与「请求」两栏。
 - **摄像头枚举必须每次实时做，不能走 mediadevices 管理器的一次性注册缓存**
   （真机缺陷：笔记本摄像头关闭后刷新设备，桌面/网页两边列表里都还有它）：
   mediadevices 的 `driver.GetManager().Register` **没有注销 API**，启动时注册

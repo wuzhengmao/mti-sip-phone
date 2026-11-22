@@ -147,6 +147,53 @@ func clamp8(v int) byte {
 	return byte(v)
 }
 
+// bgrToI420 把 DirectShow 的 BGR 打包格式转成 I420。
+//
+//	bpp=3 → RGB24（内存序 B,G,R）；bpp=4 → RGB32（内存序 B,G,R,X）
+//
+// bottomUp 为真时源图像自下而上（BITMAPINFOHEADER.biHeight > 0 的约定），
+// 需要垂直翻转。stride 是源每行字节数（可能大于 w*bpp，含行尾填充）。
+// 色度取偶数行/偶数列的像素（与 rgbaToI420 同一套 BT.601 系数）。
+func bgrToI420(pix []byte, stride, w, h, bpp int, bottomUp bool) *YUV420P {
+	srcH := h
+	if w%2 != 0 {
+		w--
+	}
+	if h%2 != 0 {
+		h--
+	}
+	dst := NewYUV420P(w, h)
+	if bpp != 3 && bpp != 4 || w <= 0 || h <= 0 {
+		return dst
+	}
+	for y := 0; y < h; y++ {
+		sy := y
+		if bottomUp {
+			sy = srcH - 1 - y
+		}
+		off := sy * stride
+		if off+w*bpp > len(pix) {
+			break
+		}
+		row := pix[off : off+w*bpp]
+		for x := 0; x < w; x++ {
+			b := int(row[x*bpp])
+			g := int(row[x*bpp+1])
+			r := int(row[x*bpp+2])
+			yy := (77*r + 150*g + 29*b) >> 8
+			dst.Y[y*dst.StrideY+x] = clamp8(yy)
+			if y%2 == 0 && x%2 == 0 {
+				u := ((-43*r - 85*g + 128*b) >> 8) + 128
+				v := ((128*r - 107*g - 21*b) >> 8) + 128
+				i := (y / 2) * dst.StrideU
+				dst.U[i+x/2] = clamp8(u)
+				dst.V[i+x/2] = clamp8(v)
+			}
+		}
+	}
+	return dst
+}
+
 // rgbaToI420FromImage 兜底：任意 image.Image → I420
 // （摄像头给出 JPEG 解码后的 RGB 或驱动只提供不常见格式时用）。
 func rgbaToI420FromImage(img image.Image) *YUV420P {
