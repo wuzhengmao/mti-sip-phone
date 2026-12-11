@@ -58,12 +58,21 @@ func themeColorNRGBA(name fyne.ThemeColorName) color.NRGBA {
 // 统一文案「MTI 软电话」（用户要求，2026-10-21）。
 const appDisplayName = "MTI 软电话"
 
+// showMainAfterRestartEnv 渲染异常自动重启时设置的进程级标记：新进程启动后
+// 直接显示主窗口（用户本来就是点它才触发的重启），见 App.watchMainRender。
+// 走环境变量是因为拉起新进程用的是 exec.Command（未设 Env，继承父进程环境），
+// 不必给重启链路加参数。
+const showMainAfterRestartEnv = "SIP_PHONE_SHOW_MAIN_AFTER_RESTART"
+
 type App struct {
 	core      *core.App
 	audioMgr  *audio.Manager
 	cfg       *config.Config
 	cfgPath   string
 	onRestart func() // 重启回调（本地端口修改后触发，REQ-UI-017）
+	// renderRestartTried 本进程已因主窗口渲染异常自动重启过一次。防止图形
+	// 环境彻底不可用（重启也救不回来）时无限重启，见 watchMainRender。
+	renderRestartTried atomic.Bool
 
 	fyne  fyne.App
 	desk  desktop.App
@@ -401,6 +410,15 @@ func (a *App) Run() {
 		fyne.Do(func() { a.onVideoWindowUserMoved(x, y) })
 	})
 	a.watchWSPortFocus() // WS 端口输入框失焦保存与重启提示
+	// 渲染异常自动重启的续接：上一个进程是因为主窗口画不出来才重启的，
+	// 新进程起来后直接把主窗口显示出来（用户本来就是点它才触发的重启）。
+	// 同时标记"本进程已自动重启过一次"——图形环境彻底不可用时不再无限重启。
+	if os.Getenv(showMainAfterRestartEnv) != "" {
+		_ = os.Unsetenv(showMainAfterRestartEnv) // 别让后续拉起的进程再继承
+		a.renderRestartTried.Store(true)
+		logx.Logger().Info("上次因主窗口渲染异常自动重启，直接显示主窗口")
+		a.showMain()
+	}
 	// 音频后端在后台初始化（音频服务不可达时可能耗时数十秒）：就绪后
 	// 刷新设置页的设备列表。回调在后台 goroutine，需 fyne.Do 回主线程。
 	if a.audioMgr != nil {
@@ -1479,6 +1497,7 @@ func (a *App) setCallUI(state int, call *core.Call) {
 			a.mainShown = true
 			a.mainW.RequestFocus()
 			a.bringMainToFront() // 恢复显示时带到前台
+			a.watchMainRender()
 		}
 		// 通话期间挂起的更新提示窗：通话结束后补弹
 		if a.updatePopupPending {
@@ -2619,6 +2638,40 @@ func (a *App) showMain() {
 	a.mainShown = true
 	a.mainW.RequestFocus()
 	a.bringMainToFront() // 显示时带到前台（修复被其他窗体遮盖）
+	a.watchMainRender()
+}
+
+// watchMainRender 主窗口显示后确认它真的画出了东西。
+//
+// 远程桌面会话切换 / 休眠唤醒后，长时间运行的进程里 GL 上下文可能已经
+// 失效，此时窗口整片纯白（见 rendercheck_windows.go 的说明）；Fyne 没有
+// 重建上下文的 API，重启程序是唯一的恢复手段。检查放后台：连续三次
+// （约 3.6 秒）都判空白才重启，避免把"刚显示、还没画第一帧"误判成坏了。
+// 通话中不重启（会掉话），等下一次显示再判。
+func (a *App) watchMainRender() {
+	if a.onRestart == nil {
+		return
+	}
+	go func() {
+		for i := 0; i < 3; i++ {
+			time.Sleep(1200 * time.Millisecond)
+			if !mainWindowBlank() {
+				return // 画出东西了（或窗口已隐藏/最小化）：正常
+			}
+		}
+		if a.core.HasActiveCall() {
+			logx.Logger().Warn("主窗口渲染异常（整片空白，GL 上下文可能已失效），通话中暂不自动重启")
+			return
+		}
+		if !a.renderRestartTried.CompareAndSwap(false, true) {
+			logx.Logger().Error("主窗口渲染仍然异常（整片空白，GL 上下文可能已失效），本进程已自动重启过一次，不再重启；请手动重启程序")
+			return
+		}
+		logx.Logger().Warn("主窗口渲染异常（整片空白，GL 上下文可能已失效），自动重启以恢复显示")
+		// 让新进程启动后直接把主窗口显示出来（它本来就是被点开的）
+		_ = os.Setenv(showMainAfterRestartEnv, "1")
+		a.onRestart()
+	}()
 }
 
 // isMainWindowVisible 主窗口显示标识（全局单一事实来源）：

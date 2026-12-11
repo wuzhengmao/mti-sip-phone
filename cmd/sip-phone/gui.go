@@ -26,7 +26,9 @@ func runGUI(app *core.App, audioMgr *audio.Manager, cfg *config.Config, cfgPath 
 	// 修复历史缺陷：旧实现"释放锁 + 拉起新进程"后不退出当前进程，
 	// 会出现新旧两个实例并存、WS 端口漂移。
 	onRestart := func() {
-		logx.Logger().Info("用户确认重启，正在重启程序")
+		// 触发原因见调用方的上一条日志（本地端口修改、自动更新安装、
+		// 主窗口渲染异常自动恢复等），这里不再复述"用户确认"之类的口径。
+		logx.Logger().Info("正在重启程序")
 		if err := restart(); err != nil {
 			logx.Logger().Error("重启失败", "err", err)
 		}
