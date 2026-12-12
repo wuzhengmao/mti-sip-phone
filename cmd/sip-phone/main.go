@@ -65,6 +65,11 @@ func main() {
 		fmt.Printf("mti-sip-phone %s (%s)\n", core.Version, core.Platform())
 		return
 	}
+	// 健康看门狗模式（内部参数，见 internal/watchdog）：作为隐藏子进程只
+	// 监视主进程，不参与自安装/单实例/日志初始化等任何启动流程。
+	if runWatchdogIfRequested() {
+		return
+	}
 	// 多实例协作用：早于这个时刻写入的「重启标记」属于上一次运行，不再触发重启。
 	startedAt := time.Now()
 
@@ -453,6 +458,12 @@ func main() {
 			stop()
 		}
 	}()
+
+	// 7.5 健康看门狗（Windows 实现，其他平台为空操作）：主进程假死——线程数
+	// 骤降、日志停摆、端口仍在监听——时，由随进程启动的隐藏子进程强杀并按原
+	// 参数重启。两次真机假死（2026-11-13、2026-12-12）线程全部消失，进程内
+	// 自愈无从运行，只有进程外兜底能恢复。探测全部走本机，与外部网络无关。
+	startHealthWatchdog(exePath, cfg.WS.Port, logDir)
 
 	// 8. 处理启动时的 sip:// 参数
 	if sipURL != "" {

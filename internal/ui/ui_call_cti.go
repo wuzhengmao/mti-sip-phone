@@ -1000,6 +1000,7 @@ func (a *App) enterCTIDialMode(mode string) {
 	a.mainShown = true
 	a.mainW.RequestFocus()
 	a.bringMainToFront()
+	a.watchMainRender()
 	if a.dialSelect != nil {
 		a.dialSelect.SetText("")
 		a.dialSelect.Enable()
