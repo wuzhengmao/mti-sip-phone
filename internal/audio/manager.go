@@ -256,7 +256,8 @@ func (m *Manager) DetachEngine() {
 	m.enqueue(m.stopStream)
 }
 
-// PlayRing 播放振铃音（循环），通话事件驱动；使用振铃专用扬声器（若已配置）。
+// PlayRing 播放振铃音（循环），由 core 的提示音编排驱动（GUI / no-ui 共用）；
+// 使用振铃专用扬声器（若已配置）。
 func (m *Manager) PlayRing() {
 	m.enqueue(func() { m.playTone(ringtone, true, true) }) // 来电振铃：振铃设备
 }
@@ -267,7 +268,7 @@ func (m *Manager) PlayHangup() {
 }
 
 // PlayRingback 播放**本地回铃音**（循环）：呼出时没有早期媒体（对端没下发
-// 回铃音）才播；对端一旦接通或回早期媒体，UI 会调 StopRing 停掉。
+// 回铃音）才播；对端一旦接通或回早期媒体，core 会调 StopRing 停掉。
 func (m *Manager) PlayRingback() {
 	m.enqueue(func() { m.playTone(ringback, true, false) }) // 本地回铃音：扬声器（用户要求）
 }

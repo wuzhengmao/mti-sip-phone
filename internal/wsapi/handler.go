@@ -28,13 +28,14 @@ type wsConn struct {
 }
 
 // serveConn 处理单个 WS 连接：事件转发 + 请求分发。
-func (s *Server) serveConn(ctx context.Context, conn *websocket.Conn) {
+// console 表示这是网页控制台页面（?client=console），见 server.go 的 conns 说明。
+func (s *Server) serveConn(ctx context.Context, conn *websocket.Conn, console bool) {
 	connCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	c := &wsConn{id: s.video.nextID.Add(1), conn: conn, ctx: connCtx}
 	// 登记连接：重启前 CloseAllWithReason 要按这条连接逐个发关闭帧
-	s.addConn(conn)
+	s.addConn(conn, console)
 	defer s.removeConn(conn)
 	// 连接断开：注销视频订阅（并通知核心层恢复视频窗口显示）
 	defer s.video.Unsubscribe(c)
@@ -178,11 +179,11 @@ func (s *Server) dispatch(ctx context.Context, c *wsConn, msg Message) {
 	case MethodAnswer, MethodHangup, MethodMute, MethodMuteMic, MethodMuteSpeaker,
 		MethodSetMicGain, MethodSetSpeakerVolume, MethodSetVideo, MethodSetVideoPreview, MethodDTMF:
 		var p struct {
-			CallID string `json:"callId"` // 可选：单通话限制，缺省自动定位当前通话（兼容旧客户端显式传）
-			Muted  bool   `json:"muted"`
-			Video  bool   `json:"video"`   // 仅 call.answer：true = 视频接听（REQ-VIDEO-004）
-			Enabled bool  `json:"enabled"` // 仅 call.setVideo / call.setVideoPreview
-			Digit  string `json:"digit"`   // 仅 call.dtmf：一个 DTMF 字符（0-9 * # A-D）
+			CallID  string `json:"callId"` // 可选：单通话限制，缺省自动定位当前通话（兼容旧客户端显式传）
+			Muted   bool   `json:"muted"`
+			Video   bool   `json:"video"`   // 仅 call.answer：true = 视频接听（REQ-VIDEO-004）
+			Enabled bool   `json:"enabled"` // 仅 call.setVideo / call.setVideoPreview
+			Digit   string `json:"digit"`   // 仅 call.dtmf：一个 DTMF 字符（0-9 * # A-D）
 			// 音量（REQ-MEDIA-006）：**百分比整数**，0 = 禁用（同开关的「关」）
 			Gain          *int `json:"gain"`          // 仅 call.setMicGain：0–200
 			SpeakerVolume *int `json:"speakerVolume"` // 仅 call.setSpeakerVolume：0–100

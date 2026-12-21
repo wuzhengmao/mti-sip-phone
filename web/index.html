@@ -3,6 +3,17 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>
+// 控制台窗口标识（窗口名）：mti-sip-phone_<host>，冒号换成下划线。
+// 服务端返回页面时按请求 Host 注入；不经服务端（直接打开文件）时按同规则回退。
+(function () {
+  var n = "__MTI_CONSOLE_WINDOW_NAME__";
+  if (n.indexOf("__MTI_") === 0) {
+    n = "mti-sip-phone_" + location.host.replace(/:/g, "_");
+  }
+  window.name = n;
+})();
+</script>
 <title>MTI 软电话控制台</title>
 <link rel="stylesheet" href="css/app.css">
 </head>

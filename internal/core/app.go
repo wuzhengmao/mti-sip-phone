@@ -73,6 +73,14 @@ type Call struct {
 
 	// startedAt 通话创建时间：call.panel 事件的 startTime 用（内部字段，不下发）。
 	startedAt time.Time
+	// ringbackPlaying 本通呼出正在放本地回铃音（没有早期媒体时自己放，见 tones.go）。
+	ringbackPlaying bool
+	// autoAnswered 本通来电是自动接听的（sip 层在启动音频流前回调
+	// OnAutoAnswered）：接通时不再 StopRing，否则会把"嘀"一起停掉。
+	autoAnswered bool
+	// endTonePlayed 本通结束提示音（忙音/挂断音）已经放过：SIP 层可能对同一
+	// 通话重复上报结束，提示音必须只响一次。
+	endTonePlayed bool
 }
 
 // RegisterInfo 注册状态快照。
@@ -197,9 +205,11 @@ type App struct {
 	audioPub audioPublisher
 
 	// 配置类能力的外部实现（见 settings.go；都是 nil = 未接入）：
-	// audioCtl 音频设备枚举与选择；sipTraceCtl SIP 信令记录开关；
+	// audioCtl 音频设备枚举与选择；tonePlayer 提示音播放（见 tones.go）；
+	// sipTraceCtl SIP 信令记录开关；
 	// autoStartCtl 开机自启项注册/移除；restartFn 重启程序（标记 + 取消 ctx）。
 	audioCtl     AudioControl
+	tonePlayer   TonePlayer
 	sipTraceCtl  func(bool)
 	autoStartCtl func(bool) error
 	restartFn    func() error
@@ -595,6 +605,9 @@ func (a *App) SetRPort(enabled bool) error {
 }
 
 // SendDTMF 通话中发送 DTMF 音。
+//
+// 本机按键回显音由这里统一触发：网页 call.dtmf 与桌面号码盘/键盘都走这条
+// 路径，只响一次（桌面空闲拨号盘不发 DTMF，单独调 PlayKeyTone）。
 func (a *App) SendDTMF(callID, digit string) error {
 	c := a.getCall(callID)
 	if c == nil {
@@ -606,6 +619,7 @@ func (a *App) SendDTMF(callID, digit string) error {
 	if a.tel == nil {
 		return ErrTelephonyNotReady
 	}
+	a.PlayKeyTone(digit)
 	return a.tel.SendDTMF(callID, digit)
 }
 
@@ -850,6 +864,11 @@ func (a *App) OnIncoming(callID string, info IncomingCall) {
 	}
 	logx.Logger().Info("收到来电", "callId", callID, "remote", info.Remote,
 		"peerName", info.PeerName, "consult", info.Consult, "hasVideo", info.HasVideo)
+	// 振铃音（GUI 与 no-ui 共用，见 tones.go）：立即自动接听不播——话机马上
+	// 接通并播"嘀"，振铃音既没必要、又会和"嘀"抢提示音设备。
+	if !info.AutoAnswer {
+		a.playRing(callID)
+	}
 	a.publishCall("call.incoming", callID)
 	a.notifyCallStatus() // 心跳 status：ringing
 }
@@ -878,16 +897,54 @@ func (a *App) OnVideoState(callID string, st VideoState) {
 }
 
 // OnRinging 呼出振铃（earlyMedia 见 EventSink.OnRinging）。
+//
+// 本地回铃音（GUI 与 no-ui 共用，见 tones.go）：**没有早期媒体**（对端没下发
+// 回铃音）才自己放；收到带 SDP 的 183（对端开始送回铃音）就停掉本地的，
+// 免得两种铃音叠在一起。重复的 180 不会重复起播。
 func (a *App) OnRinging(callID string, earlyMedia bool) {
-	if a.updateCall(callID, func(c *Call) { c.State = CallRinging }) {
+	var active, start, stop bool
+	if a.updateCall(callID, func(c *Call) {
+		// 已结束的通话不再起播回铃（迟到的 180/183 会让回铃一直响、
+		// 又没有后续事件来停它）。
+		if c.State == CallTerminated {
+			return
+		}
+		active = true
+		c.State = CallRinging
+		switch {
+		case earlyMedia && c.ringbackPlaying:
+			c.ringbackPlaying = false
+			stop = true
+		case !earlyMedia && !c.ringbackPlaying:
+			c.ringbackPlaying = true
+			start = true
+		}
+	}) && active {
+		if stop {
+			a.stopToneRing(callID, "对端已下发早期媒体")
+		}
+		if start {
+			a.playRingback(callID)
+		}
 		a.publishCall("call.ringing", callID, "earlyMedia", earlyMedia)
 	}
 }
 
 // OnEstablished 通话建立。
 func (a *App) OnEstablished(callID string) {
-	if a.updateCall(callID, func(c *Call) { c.State = CallEstablished }) {
+	var stopRing bool
+	if a.updateCall(callID, func(c *Call) {
+		c.State = CallEstablished
+		c.ringbackPlaying = false
+		// 立即自动接听本来就没播振铃音，且接通"嘀"是在音频流之前播的——
+		// 这里再 StopRing 会把"嘀"一起停掉（真机首通现象）。延迟自动接听
+		// （answer-after>0）已由 OnAutoAnswered 先停掉振铃再播"嘀"，同样跳过。
+		stopRing = !c.AutoAnswer && !c.autoAnswered
+	}) {
 		logx.Logger().Info("通话建立", "callId", callID)
+		if stopRing {
+			a.stopToneRing(callID, "通话已接通")
+		}
 		a.logAnswered(callID) // 通话记录：接通时刻（先写记录再发事件）
 		a.publishCall("call.established", callID)
 		a.notifyCallStatus() // 心跳 status：talking / holding
@@ -896,14 +953,31 @@ func (a *App) OnEstablished(callID string) {
 
 // OnTerminated 通话结束。
 func (a *App) OnTerminated(callID, reason string) {
-	var missed bool
+	var missed, playEnd, busy bool
 	if !a.updateCall(callID, func(c *Call) {
 		missed = missedOnEnd(c, reason)
 		c.State = CallTerminated
+		c.ringbackPlaying = false
+		if !c.endTonePlayed {
+			c.endTonePlayed = true
+			playEnd = true
+			busy = IsBusyReason(reason)
+		}
 	}) {
 		return
 	}
 	logx.Logger().Info("通话结束", "callId", callID, "reason", reason, "missed", missed)
+	if playEnd {
+		// 只在**首次**结束时停提示音：SIP 层可能重复上报结束，重复的
+		// StopRing 会变成多余的音频操作（单测按调用序列钉住了这一点）。
+		a.stopToneRing(callID, "通话结束")
+		if busy {
+			logx.Logger().Info("对端忙，播放遇忙音", "reason", reason)
+			a.playBusy(callID, reason)
+		} else {
+			a.playHangup(callID, reason)
+		}
+	}
 	a.logFinish(callID, reason, missed) // 通话记录：先写记录再发事件
 	// 服务端面板随通话结束清空（页面据此关闭面板）
 	a.clearServerPanels()
@@ -918,16 +992,32 @@ func (a *App) OnTerminated(callID, reason string) {
 // 弹提示——CTI 随后会下发 `CALL_FAILED`，由 `cti.failed` 给出统一的中文消息
 // （「呼叫未接通」等）。否则用户会同时看到两条失败消息（用户实测）。
 func (a *App) OnFailed(callID, reason string) {
-	var missed, ctiManaged bool
+	var missed, ctiManaged, playEnd, busy bool
 	if !a.updateCall(callID, func(c *Call) {
 		missed = missedOnEnd(c, reason)
 		ctiManaged = c.CTI.CallPhase == "ringing" || c.CTI.CallPhase == "talking"
 		c.State = CallTerminated
+		c.ringbackPlaying = false
+		if !c.endTonePlayed {
+			c.endTonePlayed = true
+			playEnd = true
+			busy = IsBusyReason(reason)
+		}
 	}) {
 		return
 	}
 	logx.Logger().Info("呼叫失败", "callId", callID, "reason", reason,
 		"missed", missed, "ctiManaged", ctiManaged)
+	if playEnd {
+		// 同 OnTerminated：重复上报不再重复停/响。
+		a.stopToneRing(callID, "呼叫失败")
+		if busy {
+			logx.Logger().Info("对端忙，播放遇忙音", "reason", reason)
+			a.playBusy(callID, reason)
+		} else {
+			a.playHangup(callID, reason)
+		}
+	}
 	a.logFinish(callID, reason, missed) // 通话记录：先写记录再发事件
 	a.clearServerPanels()               // 服务端面板随通话结束清空
 	a.publishCall("call.failed", callID, "reason", reason, "missed", missed,

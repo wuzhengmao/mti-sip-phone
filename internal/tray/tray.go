@@ -1,9 +1,11 @@
 // Package tray 仅托盘无 UI 版（-tags noui，产物 mti-sip-phone-no-ui）的系统托盘。
 //
 // 这一版**不创建任何窗口**：主界面、通话面板、视频窗口、更新提示窗全都不存在，
-// 所有操作都在网页控制台（http://127.0.0.1:<WS 端口>/）里做。托盘只做三件事：
+// 所有操作都在网页控制台（http://127.0.0.1:<WS 端口>/）里做。托盘只做四件事：
 //
 //   - 左键点击图标 / 菜单「打开控制台」→ 用系统默认浏览器打开控制台；
+//     **已有网页控制台连接时不再新开标签页**，改弹托盘气泡提醒（见 Options.ConsoleConnected）；
+//   - 菜单「在新窗口打开控制台」→ **无条件**打开（逃生口：连接状态可能滞后）；
 //   - 右键菜单「登录账号 / 退出账号」（REQ-ACC-024，与完整版托盘一致）→ 登录或
 //     退出 SIP 账号（共用「启用账户」开关）；
 //   - 右键菜单「退出」→ 退出程序（走 main 的正常退出收尾：SIP 注销、释放锁）；
@@ -33,8 +35,20 @@ const openDebounce = time.Second
 type Options struct {
 	// Title 悬停提示的基础文案（与完整版一致，形如 "MTI 软电话"）。
 	Title string
-	// OnOpen 打开控制台（左键点击图标或菜单项）。默认实现见 OpenBrowser。
+	// OnOpen 打开控制台（左键点击图标或菜单项）。调用前托盘已确认
+	// 当前**没有**网页控制台连接；实现直接打开浏览器即可。
 	OnOpen func()
+	// OnOpenNew 菜单「在新窗口打开控制台」：**无条件**打开（不检查连接状态）。
+	// 这是连接状态滞后（浏览器标签已关、WS 连接还没清掉）时的逃生口；
+	// 为 nil 时退回 OnOpen。
+	OnOpenNew func()
+	// ConsoleConnected 当前是否有网页控制台连接。nil / false 都按"没有"处理。
+	// 实现应只统计控制台页面（?client=console），不能把 SDK 客户端算进来
+	//（见 internal/wsapi/console.go）。
+	ConsoleConnected func() bool
+	// OnAlreadyOpen 已有控制台连接时点「打开控制台」的反馈（默认弹托盘气泡）。
+	// 测试可注入替身，避免依赖真实托盘。
+	OnAlreadyOpen func()
 	// OnQuit 菜单「退出」。在 systray 的消息循环里调用，实现要尽快返回
 	// （一般是 systray.Quit() 或取消 ctx，让 Run 返回）。
 	OnQuit func()
@@ -77,10 +91,10 @@ func Run(o Options) {
 	state.blueIcon = loadIcon(appicon.PhoneBluePNG(), appicon.ColorBlue)
 	state.mu.Unlock()
 
-	// 左键点击：直接开控制台（**不弹菜单**）。必须在 systray.Run 之前设置：
+	// 左键点击：智能打开控制台（**不弹菜单**）。必须在 systray.Run 之前设置：
 	// Linux 侧在注册 StatusNotifierItem 时会按"有没有左键回调"决定
 	// ItemIsMenu 属性（没有回调才用左键弹菜单）。
-	systray.SetOnTapped(openControlPage)
+	systray.SetOnTapped(func() { openControlPage(false) })
 
 	systray.Run(onReady, func() {
 		logx.Logger().Info("托盘已退出")
@@ -95,9 +109,11 @@ func onReady() {
 	signedIn := state.signedIn
 	state.mu.Unlock()
 
-	// 菜单：打开控制台 / 登录账号或退出账号 / 分隔 / 退出。右键出菜单
-	//（左键被 SetOnTapped 占用了）。
-	open := systray.AddMenuItem("打开控制台", "在浏览器中打开网页控制台")
+	// 菜单：打开控制台 / 在新窗口打开控制台 / 登录账号或退出账号 / 分隔 / 退出。
+	// 右键出菜单（左键被 SetOnTapped 占用了）。
+	open := systray.AddMenuItem("打开控制台", "在浏览器中打开网页控制台（已打开时不重复开）")
+	// 逃生口：连接状态可能滞后（浏览器标签已关、WS 还没清掉），这一项永远直接开。
+	openNew := systray.AddMenuItem("在新窗口打开控制台", "强制在新窗口打开网页控制台")
 	// 「登录账号 / 退出账号」（REQ-ACC-024，与完整版托盘菜单一致）：只在
 	// 提供 OnAccount 回调时显示；标签按注册状态（registered/registering →
 	// 退出账号，其余 → 登录账号），状态变化时经 SetTitle 刷新。
@@ -112,7 +128,12 @@ func onReady() {
 	quit := systray.AddMenuItem("退出", "退出 mti-sip-phone-no-ui")
 	go func() {
 		for range open.ClickedCh {
-			openControlPage()
+			openControlPage(false)
+		}
+	}()
+	go func() {
+		for range openNew.ClickedCh {
+			openControlPage(true)
 		}
 	}()
 	if account != nil {
@@ -200,6 +221,13 @@ func applyAccountItem() {
 	item.SetTitle(accountLabel(signedIn))
 }
 
+// trayReady 托盘是否已就绪（未就绪时 systray 的 Set* 只会记一条错误日志）。
+func trayReady() bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.ready
+}
+
 // Quit 退出托盘消息循环（Run 随即返回）。
 func Quit() {
 	systray.Quit()
@@ -247,20 +275,51 @@ func applyTooltip() {
 	systray.SetTooltip(tooltipText())
 }
 
-// openControlPage 打开控制台（左键点击与菜单项共用），带 1 秒防抖：
-// 左键双击会连来两次点击，不去重会开出两个标签。
-func openControlPage() {
+// openControlPage 打开控制台（左键点击与菜单项共用）。
+//
+// force=false：先查 ConsoleConnected。已有网页控制台连接就不再开新标签页，
+// 改为可见反馈（默认托盘气泡）——用户点托盘时最常抱怨的就是"点几次积几个"。
+// force=true ：菜单「在新窗口打开控制台」，无条件打开（逃生口）。
+//
+// 非强制路径带 1 秒防抖：左键双击会连来两次点击，第一次开页面/弹提醒，
+// 第二次直接忽略。强制路径**不参与防抖**——用户刚点托盘看到"已打开"提醒，
+// 立刻去菜单点「在新窗口打开控制台」时必须马上生效。
+func openControlPage(force bool) {
 	state.mu.Lock()
 	o := state.opts
-	if !state.lastOpen.IsZero() && time.Since(state.lastOpen) < openDebounce {
-		state.mu.Unlock()
-		return
+	if !force {
+		if !state.lastOpen.IsZero() && time.Since(state.lastOpen) < openDebounce {
+			state.mu.Unlock()
+			return
+		}
+		state.lastOpen = time.Now()
 	}
-	state.lastOpen = time.Now()
 	state.mu.Unlock()
 
-	if o.OnOpen == nil {
+	// 查连接状态不持托盘锁（它要拿 wsapi 的 connMu）。
+	connected := !force && o.ConsoleConnected != nil && o.ConsoleConnected()
+	if connected {
+		logx.Logger().Info("网页控制台已在另一个窗口打开，不再新开浏览器标签页")
+		if o.OnAlreadyOpen != nil {
+			o.OnAlreadyOpen()
+			return
+		}
+		title := o.Title
+		if title == "" {
+			title = "MTI 软电话"
+		}
+		showNotice(title, "网页控制台已在另一个窗口打开。\n如需在新窗口打开，请右键托盘图标选择「在新窗口打开控制台」。")
 		return
 	}
-	o.OnOpen()
+
+	if force {
+		logx.Logger().Info("在新窗口打开网页控制台")
+		if o.OnOpenNew != nil {
+			o.OnOpenNew()
+			return
+		}
+	}
+	if o.OnOpen != nil {
+		o.OnOpen()
+	}
 }

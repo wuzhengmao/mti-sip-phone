@@ -104,7 +104,8 @@ for pkg in "${PKGS[@]}"; do
     fi
 done
 
-rm -rf "$BIN_DIR"
+# 产物保留在 .testbin/ 不删：路径长期不变，防火墙对同一条程序路径只需放行一次。
+# （早期版本跑完就 rm -rf，下次重建同名文件，部分安全产品会当成新程序重新询问。）
 
 if [ ${#FAILED[@]} -gt 0 ]; then
     echo "失败：${FAILED[*]}" >&2

@@ -157,7 +157,7 @@ sip.Phone ──(EventSink)──► core.App ──(Bus.Publish)──► core.
 
 - **职责**：后端初始化（后台）、设备枚举与选择、全双工流（对接一个 `media.Engine`）、提示音（振铃/回铃/遇忙/挂断/**DTMF 按键音**）。
 - **关键文件**：`manager.go`（对外 API + 单 worker 队列）、`backend_malgo.go`（miniaudio 实现，含提示音设备复用与空闲关闭）、`backend_null.go`（`-tags noaudio`）、`tone.go`+`assets/`（内嵌提示音与 DTMF 合成）。
-- **关系**：`ui` 持有它（播放提示音/按键音）、`main` 创建它；通话开始时被 `AttachEngine` 接到引擎上。
+- **关系**：`main` 创建它并注入 `core.App`（`SetTonePlayer`）与 `sip.Phone`；**提示音编排在 `core/tones.go`**（GUI 与仅托盘无 UI 版共用，状态更新点触发），`ui` 直接持有它只用于设备选择与音频预处理；通话开始时被 `AttachEngine` 接到引擎上。
 - **注意**：`toneMu` **不得跨越** `InitDevice/Start/Uninit` 持有（回调要拿它，持锁即死锁）；不要持 `m.mu` 调后端。
 
 ### 4.6 `internal/updater`（自动更新）
