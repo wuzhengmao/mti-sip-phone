@@ -1,0 +1,36 @@
+# 带「预置第三方静态库」的构建镜像
+#
+# 在普通构建镜像（默认 wuzm219/msp-builder:latest，见 docker/Dockerfile）之上，
+# 把宿主已编好的 third_party/{video,audio} 装到镜像的
+#   /opt/prebuilt-third_party/{video,audio}/<target>/{include,lib}
+# CI / 新构建机 pull 这份镜像后，docker/build.sh 会把库铺回宿主的 third_party，
+# 跳过几十分钟的第三方库编译（视频 5 件 + Opus + APM 2 件 × 4 个交叉目标）。
+#
+# 构建（仓库根为上下文，third_party/src 不必进上下文——只 COPY 两棵库树）：
+#   docker build -f docker/Dockerfile.libs -t wuzm219/msp-builder-with-libs:latest .
+# 或（先校验宿主库齐全、临时 .dockerignore 排除 third_party/src、构建后推送）：
+#   ./docker/build.sh --publish-libs-image
+#
+# ⚠️ 库必须与基础镜像的工具链 / glibc 基线一致（都是在同一镜像里 `--libs` 编出来的）。
+#    基础镜像重建或换版本后，要重新跑一次 --publish-libs-image。
+ARG BASE_IMAGE=wuzm219/msp-builder:latest
+FROM ${BASE_IMAGE}
+
+COPY third_party/video/ /opt/prebuilt-third_party/video/
+COPY third_party/audio/ /opt/prebuilt-third_party/audio/
+
+# 自检：4 个交叉目标 × 8 个库缺任何一个就让镜像构建失败（半成品镜像会静默降级
+# 成无视频/无 Opus/无 AEC 的产物）。清单与 docker/build.sh、CI 校验保持一致。
+SHELL ["/bin/bash", "-c"]
+RUN set -euxo pipefail; \
+    for t in windows-amd64 windows-386 linux-amd64 linux-arm64; do \
+        for lib in libavcodec.a libavutil.a libswscale.a libvpx.a libopenh264.a; do \
+            [ -f "/opt/prebuilt-third_party/video/$t/lib/$lib" ] \
+                || { echo "缺少 /opt/prebuilt-third_party/video/$t/lib/$lib"; exit 1; }; \
+        done; \
+        for lib in libopus.a libwebrtc-audio-processing-1.a libwebrtc-audio-coding-1.a; do \
+            [ -f "/opt/prebuilt-third_party/audio/$t/lib/$lib" ] \
+                || { echo "缺少 /opt/prebuilt-third_party/audio/$t/lib/$lib"; exit 1; }; \
+        done; \
+    done; \
+    du -sh /opt/prebuilt-third_party/video /opt/prebuilt-third_party/audio

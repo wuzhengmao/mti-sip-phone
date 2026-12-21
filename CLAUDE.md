@@ -185,6 +185,15 @@ artifact，用 `release.sh --no-build --no-darwin` 一次性打包上传）—�
   （`undefined reference to std::__1::…`，_1 就是 libc++ 的命名空间）。**本机跑过
   `docker/build.sh --libs` 之后，本机只能跑测试，构建一律走容器**（`docker\build.bat`；
   **测试构建用 `docker\build.bat --target windows-amd64`**，几十秒出完整版 + 无 UI 版）。
+  **CI 用「带预置静态库」的镜像跳编库**（`docker/Dockerfile.libs`）：在基础镜像上叠
+  `/opt/prebuilt-third_party/{video,audio}`（4 目标 × 8 库：FFmpeg 5 件 + libvpx +
+  OpenH264 + libopus + APM 两件），发布为 `wuzm219/msp-builder-with-libs:latest`
+  （`docker/build.sh --publish-libs-image` 制作并推送）。`.github/workflows/build.yml`
+  的 linux job 先 `docker pull` 它（5 分钟超时），成功就 `IMAGE=...with-libs` 直接编
+  （`docker/build.sh` 在容器启动前把镜像里的库铺回宿主 `third_party/`），失败/超时则
+  完整回退到 `actions/cache` + `--libs` 现编；两条路都会执行「校验 10 个产物齐全」。
+  **基础镜像重建或换 Go 版本后必须重新发布带库镜像**（库与镜像的工具链/glibc 基线绑定）；
+  宿主 `third_party` 已齐全时预置库不会覆盖宿主。
 
 **交叉编译说明**：fyne 的 OpenGL 绑定依赖 CGO，需要**目标平台**的 gcc 工具链。
 
