@@ -68,20 +68,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 构建镜像优先用「带预置第三方静态库」的那份（wuzm219/msp-builder-with-libs）：
-      # 镜像里已含 4 目标 × 8 库，docker/build.sh 会把库铺回 third_party，省掉恢复缓存
-      # + 现编（几十分钟）。拉不到或超时（5 分钟）就完全回退到 actions/cache + --libs。
+      # 构建镜像优先用「带预置第三方静态库」的那份，按顺序试两个源，第一个成功就停：
+      #   1) ghcr.io/<owner>/<repo>-builder-with-libs（本仓库 CI 自己编库推上去的，
+      #      见 publish-libs-image.yml；包默认私有，先登录再拉）
+      #   2) wuzm219/msp-builder-with-libs（Docker Hub 备用）
+      # 两个都拉不到/超时（各 5 分钟）则 found=false，完全回退 actions/cache + --libs。
       - name: 尝试拉取带预置静态库的构建镜像
         id: libs-img
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-          if timeout 300 docker pull wuzm219/msp-builder-with-libs:latest; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "带库镜像可用：跳过第三方库缓存与编译"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::拉取 wuzm219/msp-builder-with-libs:latest 失败或超时，回退到缓存 + 现编第三方库"
-          fi
+          ghcr_image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-builder-with-libs:latest"
+          dockerhub_image="wuzm219/msp-builder-with-libs:latest"
+
+          # ghcr 包默认私有：登录失败不终止，继续尝试拉取（公开包或镜像未推送时也能走通/回退）
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null 2>&1 || true
+
+          for image in "$ghcr_image" "$dockerhub_image"; do
+            echo "尝试拉取 $image ..."
+            if timeout 300 docker pull "$image"; then
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "image=$image" >> "$GITHUB_OUTPUT"
+              echo "带库镜像可用（$image）：跳过第三方库缓存与编译"
+              exit 0
+            fi
+            echo "::warning::拉取 $image 失败或超时"
+          done
+
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::两个带库镜像都拉不到，回退到缓存 + 现编第三方库（较久）"
 
       # 第三方静态库（视频/Opus/AEC）在仓库里不入库，首次运行要编一次（较久），
       # 之后从缓存恢复，不再重复编译。版本相关的脚本变了才失效。
@@ -106,8 +123,9 @@ jobs:
 
       - name: 编译（带库镜像直编；回退路径缺第三方库时先补编，结果会写入缓存）
         env:
-          # docker/build.sh 支持 IMAGE 环境变量覆盖；带库镜像里已含 /opt/prebuilt-third_party
-          IMAGE: ${{ steps.libs-img.outputs.found == 'true' && 'wuzm219/msp-builder-with-libs:latest' || 'wuzm219/msp-builder:latest' }}
+          # docker/build.sh 支持 IMAGE 环境变量覆盖；带库镜像里已含 /opt/prebuilt-third_party。
+          # 用拉镜像步骤输出的**实际镜像全名**（ghcr 或 Docker Hub），拉不到时回退基础镜像。
+          IMAGE: ${{ steps.libs-img.outputs.found == 'true' && steps.libs-img.outputs.image || 'wuzm219/msp-builder:latest' }}
         run: |
           set -euo pipefail
           chmod +x docker/build.sh
