@@ -1,0 +1,77 @@
+name: 构建带预置静态库的镜像
+
+# 手动触发：在 CI 里编好第三方静态库（4 目标 × 8 库，约一小时），叠进构建镜像并推送
+# 到 GitHub 容器仓库（ghcr.io），供 build.yml 的 linux job 直接拉取、跳过编库。
+# 之所以放在 CI 编：本机到 Docker Hub 的 auth 端点不通，推不上去；ghcr.io 可达。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: 编第三方库并推送 ghcr.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 拉基础构建镜像
+        run: docker pull wuzm219/msp-builder:latest
+
+      - name: 编第三方静态库（视频 / Opus+AEC，约一小时）
+        run: |
+          set -euo pipefail
+          chmod +x docker/build.sh
+          ./docker/build.sh --libs
+
+      - name: 校验第三方库齐全（4 目标 × 8 库）
+        run: |
+          set -e
+          for t in windows-amd64 windows-386 linux-amd64 linux-arm64; do
+            for lib in libavcodec.a libavutil.a libswscale.a libvpx.a libopenh264.a; do
+              [ -f "third_party/video/$t/lib/$lib" ] \
+                || { echo "::error::缺少 third_party/video/$t/lib/$lib"; exit 1; }
+            done
+            for lib in libopus.a libwebrtc-audio-processing-1.a libwebrtc-audio-coding-1.a; do
+              [ -f "third_party/audio/$t/lib/$lib" ] \
+                || { echo "::error::缺少 third_party/audio/$t/lib/$lib"; exit 1; }
+            done
+          done
+
+      - name: 登录 ghcr.io
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: 构建并推送带预置静态库的镜像
+        run: |
+          set -euo pipefail
+          # ghcr 要求镜像名全小写，github.repository 可能含大写
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')-builder-with-libs:latest"
+          echo "目标镜像：$image"
+
+          # third_party/src 是几百 MB 源码包，不能进构建上下文；临时 .dockerignore
+          # 在步骤结束（含失败）时删除，仓库里不留死文件。
+          trap 'rm -f .dockerignore' EXIT
+          cat > .dockerignore <<'EOF'
+          # publish-libs-image.yml 临时生成，构建结束自动删除
+          .git
+          dist
+          third_party/src
+          EOF
+
+          docker build --progress=plain \
+            -f docker/Dockerfile.libs \
+            --build-arg BASE_IMAGE=wuzm219/msp-builder:latest \
+            -t "$image" \
+            .
+          docker push "$image"
+          echo "::notice::带预置静态库的镜像已推送：$image"
+
+      - name: 清理临时 .dockerignore（兜底）
+        if: always()
+        run: rm -f .dockerignore
