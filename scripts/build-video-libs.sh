@@ -255,22 +255,8 @@ setup_toolchain() {
 }
 
 # ---------- 源码下载 ----------
-
-fetch_src() {
-    mkdir -p "$SRC_DIR"
-    local name="$1" url="$2" dir="$3"
-    if [ -d "$SRC_DIR/$dir" ] && [ ! -f "$SRC_DIR/$dir/.stamp" ]; then
-        echo "  源码已存在：$dir"
-    fi
-    if [ ! -d "$SRC_DIR/$dir" ]; then
-        echo "  下载 $name ..."
-        local arc="$SRC_DIR/$name"
-        curl -fsSL --retry 3 -m 900 -o "$arc" "$url"
-        tar -xf "$arc" -C "$SRC_DIR"
-        rm -f "$arc"
-    fi
-    touch "$SRC_DIR/$dir/.stamp"
-}
+# 公共实现（含 CA 证书包刷新，构建镜像的根证书库不认识部分下载站点的证书链）
+. "$ROOT/scripts/lib-fetch-src.sh"
 
 # ---------- 各库构建 ----------
 

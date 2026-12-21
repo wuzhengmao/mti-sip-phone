@@ -120,6 +120,31 @@ docker build --progress=plain -t wuzm219/msp-builder docker/   # 等价于 docke
 docker push wuzm219/msp-builder:latest
 ```
 
+### 带预置静态库的镜像（`msp-builder-with-libs`）
+
+第三方静态库（视频 5 件 + Opus + APM 2 件 × 4 个交叉目标）编一次要几十分钟。
+`docker/Dockerfile.libs` 把宿主已编好的两棵库树装进基础镜像的
+`/opt/prebuilt-third_party/{video,audio}`，发布成 **`wuzm219/msp-builder-with-libs:latest`**。
+CI 与其它构建机 pull 这份镜像即可跳过编库：
+
+```bash
+# 制作并推送（先校验宿主 4 目标 × 8 库齐全；不齐会提示先跑 --libs）
+bash docker/build.sh --publish-libs-image
+
+# 用带库镜像构建：容器启动前会把镜像里的库铺回宿主 third_party/
+IMAGE=wuzm219/msp-builder-with-libs:latest bash docker/build.sh
+
+# 只铺库不编译（轻量检查用；宿主已齐全时什么都不做）
+IMAGE=wuzm219/msp-builder-with-libs:latest bash docker/build.sh --prepare-libs
+```
+
+- 库必须与基础镜像的工具链 / glibc 基线一致（就是在同一镜像里 `--libs` 编出来的）。
+  **基础镜像重建或换 Go 版本后要重新 `--publish-libs-image`**。
+- 宿主 `third_party` 已经齐全时，带库镜像的预置库不会被使用（不会覆盖宿主）。
+- 宿主不齐、镜像里也没有预置库时，行为与以前一致（缺库走 `--libs` 现编，或缺库降级）。
+- 制作镜像时 `docker/build.sh` 会在仓库根临时生成 `.dockerignore`（排除
+  `third_party/src`、`.git`、`dist`），构建结束自动删除/恢复，不会污染 git status。
+
 ## 排查
 
 | 症状 | 原因/处理 |
