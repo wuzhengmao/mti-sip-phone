@@ -281,15 +281,18 @@ func (p *Phone) answerIncoming(callID string, mode answerMode, auto bool) error 
 			return
 		}
 		cs.established = true
-		// 自动接听接通：给用户一个"嘀"提示音（手动接听不播）。走独立的提示音
-		// 播放设备、不经过通话媒体流。
+		// 自动接听接通：给用户一个"嘀"提示音（手动接听不播）。提示音编排
+		// 统一在 core（GUI 与 no-ui 共用一份），经可选接口上报——测试里的
+		// 精简 sink 没实现它，只是不播提示音，不影响其它流程。
 		//
 		// ⚠️ 必须在**启动音频流之前**播：提示音设备（Playback）若在全双工流设备
 		// （Duplex）运行期间创建，首通会静默（真机：首通"嘀"听不见、挂断音却正常
 		// ——挂断音是在流设备停止之后播的）。在流之前播则与振铃音同一条路径，
-		// 首通也正常。自动接听无振铃音，UI 侧也不会再 StopRing（见 call.established）。
-		if auto && p.audio != nil {
-			p.audio.PlayBeep()
+		// 首通也正常。自动接听无振铃音，接通时也不会 StopRing（见 core.OnEstablished）。
+		if auto {
+			if a, ok := p.sink.(interface{ OnAutoAnswered(string) }); ok {
+				a.OnAutoAnswered(cs.id)
+			}
 		}
 		p.attachAudio(cs.engine)
 		cs.engine.Start()

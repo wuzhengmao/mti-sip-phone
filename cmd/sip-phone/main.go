@@ -52,6 +52,11 @@ var instanceSlot = flag.Int("instance", 0, "实例槽位（多实例沙箱，0=�
 // showVersion 打印版本与目标平台后退出（CI 冒烟测试用：不需要图形会话）。
 var showVersion = flag.Bool("version", false, "打印版本号后退出")
 
+// consoleConnected 当前是否有网页控制台连接（?client=console 的 WS 连接）。
+// 仅 no-ui 托盘使用（见 gui_noui.go 的 tray.Options.ConsoleConnected）；
+// WS 服务创建后由 main 注入，其它变体不读取。
+var consoleConnected func() bool
+
 func main() {
 	// macOS：AppKit 只能在**主线程**上使用。仅托盘无 UI 版的 systray.Run 只做
 	// LockOSThread（锁住"调用它的当前线程"），Fyne 的 GLFW 同理——main 一开始
@@ -370,6 +375,9 @@ func main() {
 	// 网页控制台的配置页要枚举/选择音频设备（REQ-WS-016）：core 不能 import
 	// internal/audio（会循环），所以注入一个适配器。
 	app.SetAudioControl(audio.NewControl(audioMgr))
+	// 提示音播放（振铃/回铃/挂断/忙音/自动接听"嘀"/按键音）：编排在 core，
+	// GUI 与仅托盘无 UI 版共用（no-ui 不链接界面层，必须由核心层触发）。
+	app.SetTonePlayer(audioMgr)
 	// 音频后端是后台初始化的：就绪后广播 audio.ready，网页据此刷新设备列表
 	//（桌面版用自己的 OnReady 回调刷新下拉，两者互不顶掉，见 Manager.OnReady）
 	audioMgr.OnReady(app.NotifyAudioReady)
@@ -450,6 +458,9 @@ func main() {
 		_ = cfg.Save(cfgPath)
 	}
 	srv := wsapi.New(app)
+	// no-ui 托盘判断"网页控制台是否已打开"的数据源（只认 ?client=console 的连接，
+	// 见 internal/wsapi/console.go；SDK 连接不算）。
+	consoleConnected = srv.ConsoleConnected
 	// 重启/安装更新前用它把「即将重启」写进 WS 关闭帧（浏览器的 CloseEvent 能读到 code+reason）
 	notifyRestarting = func(reason string) { srv.CloseAllWithReason(reason) }
 	go func() {

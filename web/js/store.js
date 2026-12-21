@@ -37,8 +37,12 @@ window.SipApp = window.SipApp || {};
   // SDK 门面：引导器 connect() 返回的**稳定对象**（不是 SDK 实例）。事件只订阅一次，
   // 热更新换实例时门面内部自动切到新实例、并自动重挂这些订阅——界面代码零改动，
   // 也不会接触到 SDK 实例本身。
+  //
+  // ?client=console 是**确定性标识**：软电话据此区分"网页控制台"与"SDK 客户端"
+  //（SDK 默认识别为 ?client=sdk，未带标识的第三方连接按 SDK 处理）。no-ui 版
+  // 托盘点「打开控制台」时靠它判断是否已有控制台在用，避免重复开标签页。
   const sdk = SipPhoneBootstrap.connect({
-    url: 'ws://' + location.host + '/ws',
+    url: 'ws://' + location.host + '/ws?client=console',
     onClient: function (client, meta) {
       console.log('[控制台] SDK 已就绪 v' + meta.version + ' build=' + (meta.buildTime || '—'));
     },

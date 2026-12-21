@@ -96,16 +96,28 @@ func runGUI(app *core.App, _ *audio.Manager, cfg *config.Config, _ string, ctx c
 
 	logx.Logger().Info("仅托盘无 UI 版已启动（无界面，全部操作走网页控制台）",
 		"控制台", url, "版本", core.Version)
+	open := func(why string) {
+		logx.Logger().Info("打开网页控制台", "url", url, "方式", why)
+		if err := tray.OpenBrowser(url); err != nil {
+			// 托盘点不开浏览器时用户会以为"点了没反应"，日志是唯一线索
+			logx.Logger().Warn("打开浏览器失败", "url", url, "err", err)
+		}
+	}
 	tray.Run(tray.Options{
 		// 托盘提示与完整版**完全一致**（形如 "MTI 软电话 - 2999"）：
 		// 不带版本号、也不区分变体名——两个版本是同一个应用（用户要求）
 		Title: "MTI 软电话",
+		// 当前有没有网页控制台在用（main 注入的 wsapi.Server.ConsoleConnected）。
+		// 只有 ?client=console 的 WS 连接算数；SDK 客户端不算——否则 SDK 连着
+		// 而控制台没开时会误判成"已打开"，点托盘什么都不做。
+		ConsoleConnected: consoleConnected,
 		OnOpen: func() {
-			logx.Logger().Info("打开网页控制台", "url", url)
-			if err := tray.OpenBrowser(url); err != nil {
-				// 托盘点不开浏览器时用户会以为"点了没反应"，日志是唯一线索
-				logx.Logger().Warn("打开浏览器失败", "url", url, "err", err)
-			}
+			// 托盘已确认当前没有控制台连接
+			open("左键/菜单")
+		},
+		OnOpenNew: func() {
+			// 逃生口：连接状态可能滞后（标签已关、WS 还没清掉），无条件新开
+			open("强制新窗口")
 		},
 		// 「登录账号 / 退出账号」（REQ-ACC-024，与完整版托盘菜单一致）：signedIn
 		// 为当前是否在"已注册侧"，点击取反执行登录/退出。SetRegistered 会落盘 +

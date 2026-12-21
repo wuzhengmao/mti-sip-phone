@@ -88,8 +88,12 @@ build.bat
 ./scripts/test.sh                                  # 默认全部测试包
 ./scripts/test.sh -p ./internal/media/ -- -run SRTP -v   # -- 之后是 go test 的测试参数
 ./scripts/test.sh -p ./internal/sip/
+scripts\test.bat -p ./internal/sip/                # Windows 上优先用这个（cmd/PowerShell 均可，走同一条固定路径）
 
 # 测试（等价的手工方式）：CGO 包（audio）需要 gcc，用 build.bat 同款工具链：
+# 注意：Windows 上直接 go test 会把测试二进制链到每次新建的 %TEMP%\go-build*\b001\，
+# 防火墙把它当新程序、每次都问一次——需要固定路径就走上面的 test.sh / test.bat。
+# 下面的写法只在非 Windows、或需要脚本未覆盖的 -tags 等参数时使用。
 export CC="<WinLibs mingw64/bin/gcc.exe 路径>"   # build.bat 输出里可见
 export CGO_ENABLED=1
 go test ./internal/media/ ./internal/wsapi/ ./internal/sip/ ./internal/ui/ ./internal/updater/

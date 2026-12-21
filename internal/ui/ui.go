@@ -307,7 +307,6 @@ type App struct {
 	videoSizedH     int           // 同上，高
 	videoFullscreen bool
 	webVideoOn      bool // 有网页正在接收视频画面（REQ-VIDEO-009，此时不显示视频窗口）
-	ringbackOn      bool // 正在放本地回铃音（没有早期媒体时自己放，避免重复放）
 	videoTopmost    bool // 视频窗口是否被用户置顶（REQ-VIDEO-015：已持久化到配置）
 	videoShown      bool // 视频窗口当前是否显示（Fyne 无 Visible() 查询 API，只能自己记）
 
@@ -573,18 +572,25 @@ func (a *App) appendDialKey(key string) {
 // onKeypadDigit 拨号键与键盘数字的统一处理（REQ-UI-029）：
 // 本机回显按键音；**通话中**同时向对端发 DTMF（RFC 4733，REQ-CALL-006）——
 // 发送条件与界面状态绑定，空闲时只响一声、不发任何信令。
+//
+// 按键音统一由 core 编排（网页 call.dtmf 与桌面号码盘共用一份）：
+//   - 通话中：core.SendDTMF 内部播放一次，**这里不能再放**，否则同一按键双响；
+//   - 空闲/拨号复用：只输入号码，走 core.PlayKeyTone 回显。
 func (a *App) onKeypadDigit(key string) {
+	inCall := a.uiState == uiInCall && a.activeCallID != "" && a.ctiDialMode == ""
 	switch {
 	case a.onKeyTone != nil: // 测试注入
 		a.onKeyTone(key)
-	case a.audioMgr != nil:
-		a.audioMgr.PlayDTMF(key)
+	case inCall:
+		// 按键音由下面的 core.SendDTMF 统一触发（见函数头注释）
+	case a.core != nil:
+		a.core.PlayKeyTone(key)
 	}
 	// CTI 拨号复用模式：只输入、不发 DTMF（REQ-ACC-026 第 2 点"不再发 DTMP"）
 	if a.ctiDialMode != "" {
 		return
 	}
-	if a.uiState == uiInCall && a.activeCallID != "" {
+	if inCall && a.core != nil {
 		if err := a.core.SendDTMF(a.activeCallID, key); err != nil {
 			logx.Logger().Debug("发送 DTMF 失败", "digit", key, "err", err)
 		}
@@ -2195,11 +2201,7 @@ func (a *App) onEvent(ev core.Event) {
 			a.localVideoEver = false
 			a.videoSized = false
 			a.setCallUI(uiRinging, call)
-			// 立即自动接听（本地开关 / answer-after=0）不播振铃音：话机马上会
-			// 自动接通并播"嘀"，振铃音既没必要、又会和"嘀"抢提示音设备。
-			if a.audioMgr != nil && !call.AutoAnswer {
-				a.audioMgr.PlayRing()
-			}
+			// 振铃音由 core 在 OnIncoming 统一触发（GUI / no-ui 共用，见 core/tones.go）
 		}
 
 	case "call.video":
@@ -2276,26 +2278,11 @@ func (a *App) onEvent(ev core.Event) {
 		// 183 附 SDP 时媒体引擎已创建：把会话内记忆的扬声器/麦克风
 		// 状态下发（呼叫阶段关闭扬声器即可屏蔽回铃音，REQ-UI-023）。
 		//
-		// 回铃音（用户要求）：**有早期媒体**（183+SDP）时由对端下发、媒体层
-		// 直接播放，本端不放；**没有早期媒体**才放本地回铃音（ringback.wav）。
+		// 本地回铃音（有无早期媒体）由 core 在 OnRinging 统一编排
+		//（GUI / no-ui 共用，见 core/tones.go）。
 		if callID, call := callData(ev.Data); call != nil && callID == a.activeCallID {
 			a.activeCall = call
 			a.applySessionAudioState()
-			early := false
-			if m, ok := ev.Data.(map[string]any); ok {
-				early, _ = m["earlyMedia"].(bool)
-			}
-			if a.audioMgr != nil {
-				if early && a.ringbackOn {
-					a.ringbackOn = false
-					logx.Logger().Info("对端已下发早期媒体，停止本地回铃音")
-					a.audioMgr.StopRing() // 对端开始送回铃音了，停掉本地的
-				} else if !early && !a.ringbackOn {
-					a.ringbackOn = true
-					logx.Logger().Info("无早期媒体，播放本地回铃音")
-					a.audioMgr.PlayRingback()
-				}
-			}
 		}
 
 	case "call.video-established":
@@ -2306,13 +2293,7 @@ func (a *App) onEvent(ev core.Event) {
 			a.activeCall = call
 			a.savedNumber = call.Remote
 			a.setCallUI(uiInCall, call)
-			// 通话建立：停止振铃音（含本地回铃音）。立即自动接听的通话没播过
-			// 振铃音，且接通「嘀」是在流设备之前播的——这里再 StopRing 会把「嘀」
-			// 一起停掉，故自动接听不调（手动/延迟接听照旧停振铃）。
-			a.ringbackOn = false
-			if a.audioMgr != nil && !call.AutoAnswer {
-				a.audioMgr.StopRing()
-			}
+			// 停止振铃/回铃与自动接听"嘀"的处理都在 core.OnEstablished（见 tones.go）
 		}
 
 	case "cti.agent":
@@ -2439,7 +2420,6 @@ func (a *App) onEvent(ev core.Event) {
 		// 必须在下面 call.failed 的提前 return 之前。
 		a.historyOnCallEnded()
 		a.contactsOnCallEnded()
-		// 停止振铃音，并按结果放提示音：遇忙放忙音，其余放挂断音
 		reason := ""
 		missed := false
 		ctiManaged := false
@@ -2460,16 +2440,8 @@ func (a *App) onEvent(ev core.Event) {
 				a.notifyMissedCall(call, ringFor)
 			}
 		}
-		if a.audioMgr != nil {
-			a.ringbackOn = false
-			a.audioMgr.StopRing()
-			if isBusyReason(reason) {
-				logx.Logger().Info("对端忙，播放遇忙音", "reason", reason)
-				a.audioMgr.PlayBusy()
-			} else {
-				a.audioMgr.PlayHangup()
-			}
-		}
+		// 停止振铃、遇忙/挂断提示音由 core 在 OnTerminated/OnFailed 统一编排
+		//（GUI / no-ui 共用，见 core/tones.go）。
 		if ev.Name == "call.failed" {
 			if ctiManaged {
 				// CTI 接管的话务（收到过 CALL_RINGING）：SIP 侧原因不弹窗——
@@ -2506,15 +2478,9 @@ func (a *App) onEvent(ev core.Event) {
 	}
 }
 
-// isBusyReason 呼叫失败原因是否属于"忙"：486 Busy Here / 600 Busy Everywhere
-// （sip 层给的 reason 形如 "486 Busy Here"）。
-func isBusyReason(reason string) bool {
-	code := 0
-	if _, err := fmt.Sscanf(reason, "%d", &code); err != nil {
-		return false
-	}
-	return code == 486 || code == 600
-}
+// isBusyReason 呼叫失败原因是否属于"忙"：486 Busy Here / 600 Busy Everywhere。
+// 实现在 core（提示音编排与网页共用同一份），这里保留给界面测试。
+func isBusyReason(reason string) bool { return core.IsBusyReason(reason) }
 
 // regText 注册状态中文文案（顶栏显示的就是它）。
 // 「注册中」不写省略号：顶栏空间有限，圆点的黄色已经表示"进行中"。
@@ -2774,25 +2740,25 @@ func (a *App) saveAccount() {
 		heartbeat = 20
 	}
 	acc := config.Account{
-		Enabled:      a.accEnabled.Checked,
-		Server:       host,
-		Port:         port,
-		Expires:      expires,
-		CTIHeartbeat: heartbeat,
-		RPort:        a.rportCheck.Checked,
-		STUNEnabled:  a.accStunCheck.Checked,
-		STUNServer:   a.accStunServer.Text,
-		Proxy:        a.accProxy.Text,
-		Domain:       config.NormalizeDomain(a.accDomain.Text),
-		PublicIP:     declaredIP,
-		Transport:    config.NormalizeTransport(a.accTransport.Selected),
-		TLSVerify:    a.tlsVerifyCheck.Checked,
-		SRTP:         config.NormalizeSRTP(srtpValueOfLabel(a.accSRTP.Selected)),
-		Account:      a.accAccount.Text,
-		AuthUser:     a.accAuthUser.Text,
-		Password:     a.accPassword.Text,
-		DisplayName:  a.accDisplay.Text,
-		Slaves:       parseSlaves(a.accSlaves.Text),
+		Enabled:       a.accEnabled.Checked,
+		Server:        host,
+		Port:          port,
+		Expires:       expires,
+		CTIHeartbeat:  heartbeat,
+		RPort:         a.rportCheck.Checked,
+		STUNEnabled:   a.accStunCheck.Checked,
+		STUNServer:    a.accStunServer.Text,
+		Proxy:         a.accProxy.Text,
+		Domain:        config.NormalizeDomain(a.accDomain.Text),
+		PublicIP:      declaredIP,
+		Transport:     config.NormalizeTransport(a.accTransport.Selected),
+		TLSVerify:     a.tlsVerifyCheck.Checked,
+		SRTP:          config.NormalizeSRTP(srtpValueOfLabel(a.accSRTP.Selected)),
+		Account:       a.accAccount.Text,
+		AuthUser:      a.accAuthUser.Text,
+		Password:      a.accPassword.Text,
+		DisplayName:   a.accDisplay.Text,
+		Slaves:        parseSlaves(a.accSlaves.Text),
 		PreferPrimary: a.accPreferPrimary.Checked,
 	}
 	if acc.Enabled && (acc.Server == "" || acc.Account == "") {

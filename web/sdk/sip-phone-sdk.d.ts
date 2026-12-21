@@ -4,7 +4,7 @@
 
 declare class SipPhoneSDK {
   constructor(options?: {
-    /** 软电话 WS 地址，默认 ws://127.0.0.1:8765/ws */
+    /** 软电话 WS 地址，默认 ws://127.0.0.1:8765/ws?client=sdk（?client=sdk 用于与网页控制台连接区分） */
     url?: string;
     /**
      * sip:// 或 sips:// 链接（如 sip://账号:密码@服务器；sips:// 表示走 TLS，

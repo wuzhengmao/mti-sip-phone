@@ -1,6 +1,7 @@
 package wsapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -62,9 +63,12 @@ type Server struct {
 	// "只监听回环 + 拒绝非回环"的既有安全边界。
 	// ⚠️ 放开后没有鉴权，见 config.WSConfig.AllowRemote 的说明。
 	allowRemote atomic.Bool
-	// conns 当前所有 WS 连接（重启前用指定关闭码/原因逐个关闭，见 CloseAllWithReason）
+	// conns 当前所有 WS 连接（重启前用指定关闭码/原因逐个关闭，见 CloseAllWithReason）。
+	// value = 是否为**网页控制台**连接：由握手 URL 的 ?client=console 显式标识
+	//（SDK 是 ?client=sdk；**未带标识一律按 SDK**——误判成 SDK 最多多开一次
+	// 控制台页面，误判成控制台会让用户以为控制台开着而打不开，代价不对等）。
 	connMu sync.Mutex
-	conns  map[*websocket.Conn]struct{}
+	conns  map[*websocket.Conn]bool
 }
 
 // RemoteAllowed 当前是否允许远程连接（配置值，供界面/日志展示）。
@@ -77,7 +81,7 @@ func (s *Server) Port() int { return int(s.port.Load()) }
 func New(app *core.App) *Server {
 	return &Server{
 		app: app, video: newVideoHub(app), unreg: newUnregGuard(app),
-		conns: make(map[*websocket.Conn]struct{}),
+		conns: make(map[*websocket.Conn]bool),
 	}
 }
 
@@ -116,9 +120,10 @@ func (s *Server) CloseAllWithReason(reason string) {
 }
 
 // addConn / removeConn 维护连接集合（serveConn 调用）。
-func (s *Server) addConn(c *websocket.Conn) {
+// console 来自握手 URL 的 ?client=console（见 handleWS）。
+func (s *Server) addConn(c *websocket.Conn, console bool) {
 	s.connMu.Lock()
-	s.conns[c] = struct{}{}
+	s.conns[c] = console
 	s.connMu.Unlock()
 }
 
@@ -229,7 +234,35 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if name == "index.html" {
+		s.serveIndex(w, r)
+		return
+	}
 	s.serveAsset(w, name)
+}
+
+// consoleWindowNamePlaceholder index.html 里的 window.name 占位（带引号，
+// 会被替换成 JSON 字符串字面量）。页面同时保留按 location.host 计算的同规则
+// 回退：不经过本服务（直接打开文件）时也能得到一致的窗口标识。
+const consoleWindowNamePlaceholder = `"__MTI_CONSOLE_WINDOW_NAME__"`
+
+// serveIndex 输出控制台外壳，并把按请求 Host 算出的窗口标识注入页面。
+// 用 JSON 编码注入值（带引号、转义），避免把 Host 头直接拼进 JS。
+func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
+	data, err := web.Assets.ReadFile("index.html")
+	if err != nil {
+		http.NotFound(w, nil)
+		return
+	}
+	host := r.Host
+	if host == "" {
+		host = fmt.Sprintf("127.0.0.1:%d", s.Port())
+	}
+	quoted, _ := json.Marshal(ConsoleWindowName(host))
+	data = bytes.Replace(data, []byte(consoleWindowNamePlaceholder), quoted, 1)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write(data)
 }
 
 // handleStatic JS SDK 静态文件（/sdk/*）。
@@ -431,8 +464,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	// 是一整份 CSV 文本，稍大一点就会被默认上限拒掉（表现为连接断开、没有
 	// 任何业务错误，极难排查）。仅回环连接，4MB 足够且没有滥用面。
 	conn.SetReadLimit(4 << 20)
-	logx.Logger().Info("网页已连接", "remote", r.RemoteAddr)
-	s.serveConn(r.Context(), conn)
+	// 客户端类型是**确定性信号**（不按心跳/消息内容猜）：控制台页面显式带
+	// ?client=console，SDK 带 ?client=sdk；其它（含未带标识的第三方连接）
+	// 一律按 SDK 处理——见 Server.conns 的代价说明。
+	isConsole := r.URL.Query().Get("client") == "console"
+	logx.Logger().Info("网页已连接", "remote", r.RemoteAddr, "控制台", isConsole)
+	s.serveConn(r.Context(), conn, isConsole)
 }
 
 // remoteAllowed 该请求是否放行：默认只放回环来源；配置里开了"允许远程连接"

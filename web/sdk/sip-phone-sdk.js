@@ -42,16 +42,18 @@
   const DEFAULT_WS_URL = function () {
     // 页面由软电话提供（http://127.0.0.1:8765/）时同源连接；
     // 以 file:// 打开时回退默认地址。
+    // ?client=sdk 是**确定性标识**：软电话据此把 SDK 连接与网页控制台
+    //（?client=console）区分开（no-ui 托盘据此判断控制台是否已打开）。
     if (global.location && /^https?:$/.test(global.location.protocol)) {
-      return 'ws://' + global.location.host + '/ws';
+      return 'ws://' + global.location.host + '/ws?client=sdk';
     }
-    return 'ws://127.0.0.1:8765/ws';
+    return 'ws://127.0.0.1:8765/ws?client=sdk';
   };
 
   class SipPhoneSDK {
     /**
      * @param {Object} options
-     * @param {string} [options.url]        软电话 WS 地址，默认 ws://127.0.0.1:8765/ws
+     * @param {string} [options.url]        软电话 WS 地址，默认 ws://127.0.0.1:8765/ws?client=sdk
      * @param {string} [options.sipUri]     sip:// 或 sips:// 链接（如 sip://账号:密码@服务器）。
      *                                      设置后有两重作用（REQ-SDK-007）：
      *                                      1. **连不上就拉起**：首次 WS 连接失败时自动通过该 URI
